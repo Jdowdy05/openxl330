@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.2.1 (2026-12-01, beta)
+
+**fast17 has now run on hardware**, on a six-servo XL330-M288 arm (macOS, BusLinker and U2D2):
+- 100 Hz motion with grouped reads and writes, at 1 Mbaud;
+- the raw torque command (`set_torque(..., compensate=False)`), in a gravity-compensated teach mode;
+- an over-the-bus ID change (`set-id`) across a power cycle;
+- `experimental flash-all` from stock, and back to stock through Dynamixel Wizard's Firmware Recovery, each servo with the other five connected.
+
+Not yet run on hardware: sensor reacquire, armed operation between 7 and 8 V, the 65 °C shutoff, and the XL330-M077 images. The bundled firmware is unchanged (fast17).
+
+- **README:** results from the six-servo arm against stock firmware lead the page, with the comparison video. The earlier single-servo pendulum results moved to [docs/single-servo-tests.md](docs/single-servo-tests.md). The firmware release table moved here (below). New banner.
+- **New example, [gravity_teach.py](examples/gravity_teach.py):** gravity-compensated teach mode from your own robot model, with a per-joint scale calibration. Gear friction holds the arm where it is released.
+- **Fixed:** the `experimental flash-all` plan printed `install None` when the default release was used. It now names the release.
+- **Docs:**
+  - [adapters](docs/adapters.md): on macOS an FTDI adapter such as the U2D2 waits about 16 ms per exchange (about 50 Hz for a read-and-write loop), and pyftdi cannot avoid it without root. Use a USB-CDC adapter such as the BusLinker for 100 Hz or more.
+  - [API guide](docs/api.md): how a control loop should handle an occasional missed or corrupted reply, and gravity compensation with the torque command.
+  - [experimental](docs/experimental.md) and [returning to stock](docs/returning-to-stock.md): the six-servo evidence, and a stock bystander whose Goal Position RAM byte changed during another servo's install (a warning, RAM only).
+  - [known limitations](docs/limitations.md): the supply-voltage trip acts on a single reading, so long chains need short, thick power wiring.
+
+## Firmware releases
+
+What each FW231 release added. `openxl330 version` shows the bundled release, and `openxl330 status` shows what each servo runs.
+
+| FW231 release | Change |
+| --- | --- |
+| fast10 | Motion block and Fast Sync Read |
+| fast11 | Application reboot after a hang and last-reset diagnostics |
+| fast12 | Retargeting during a move, release ID and loader CRC readback |
+| fast13 | Caches the loader CRC at boot |
+| fast14 | Generates the temperature lookup table from a thermistor model with the same table values as fast13 |
+| fast15 | Records when the watchdog's settings fail to apply at start-up (`last_reset()`: `iwdg_update_timeout`) |
+| fast16 | Direct torque command in N·m (`set_torque()`; register map ABI 4) |
+| `fw231-comp2-fast17` (bundled default), `-log`, `-m077`, `-m077-log` | Over-the-bus ID change (`openxl330 set-id`), sensor reacquire after an encoder dropout, the 8.0 V upper limit with its warning and switch, the XL330-M077 beta images, and logging images (register map ABI 5) |
+
 ## 0.2.0 (2026-11-24, beta)
 
 **Not yet run on hardware.**

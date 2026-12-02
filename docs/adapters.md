@@ -22,7 +22,11 @@ First installation uses the actual **stock** baud for discovery. The retained lo
 
 ## FTDI latency
 
-The USB-to-serial driver can add more delay than the wire transmission itself. With the macOS FTDI driver, a single exchange can take about 15 ms. A CDC-style adapter can give lower latency. Measure end-to-end performance on your adapter and check it under the same bus load and host scheduling as your application.
+The USB-to-serial driver can add more delay than the wire transmission itself. Measure end-to-end performance on your adapter, under the same bus load and host scheduling as your application.
+
+On macOS, an FTDI adapter such as the U2D2 waits for the chip's 16 ms latency timer on every exchange, and the system driver offers no way to lower it. Reading six servos then takes about 16 ms, so a loop that writes and reads every cycle tops out near 50 Hz. Opening the FTDI chip directly through libusb (for example with pyftdi) does not get around this without root: the system driver stays attached to the same USB endpoint, and reply bytes go missing.
+
+A USB-CDC adapter, such as the BusLinker, has no such timer. On a six-servo arm at 1 Mbaud, a Fast Sync Read took 3.8 ms and a write plus a read 8.2 ms. Writes at 100 Hz with a read every second cycle ran with no errors. Use a CDC adapter for loops of 100 Hz or more on macOS.
 
 On Linux, the library warns if it can read the driver’s FTDI latency timer and its value is above 1 ms. The warning prints the command for the exact device. For example, with `ttyUSB0` and the timer file present, an administrator can lower it until the device is unplugged.
 

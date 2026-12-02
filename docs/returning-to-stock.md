@@ -1,6 +1,6 @@
 # Returning to stock firmware
 
-> **Experimental.** This route was tested on one bench with two XL330-M288 servos (macOS, November 2026), using prototype scripts. The `openxl330 experimental uninstall` commands themselves have so far been tested only against the simulated bus. Writing back stock settings that a user had changed has not been tested on hardware. See [experimental commands](experimental.md) for the evidence and its limits.
+> **Experimental.** This route has run on the six XL330-M288 servos of one arm (macOS, November 2026, Dynamixel Wizard 2.16.4.7, a BusLinker adapter), each converted with the other five on the bus, and before that on a two-servo bench. Writing back stock settings that a user had changed has not been tested on hardware. See [experimental commands](experimental.md) for the evidence and its limits.
 
 openxl330 never ships, downloads or reads stock firmware. ROBOTIS Dynamixel Wizard 2.0 installs it, and openxl330 records the servo's settings before and restores them after.
 
@@ -22,7 +22,7 @@ Dynamixel Wizard's *Firmware Update* cannot remove openxl330 firmware: it report
    The command asks for confirmation; `--yes` skips it, and outside a terminal `--yes` is required. This step is refused if another servo already answers as ID 1 at 57600 baud. It is also refused if a stock servo other than V53 sits at 57600: it would stay there through the loader's banner and Wizard's recovery traffic, and only V53 was tested that way. Update that servo in Wizard, unplug it, or pass `--allow-untested`. After the recovery this servo starts as ID 1 at 57600 too, and the two would collide, so change that servo's ID or unplug it first.
 2. **Run Wizard's recovery.** Close openxl330 and anything else using the port. In Dynamixel Wizard 2.0, open Tools > Firmware Recovery, choose XL330-M288, the latest firmware and your adapter.
 
-   No power cycle is needed: Wizard finds the waiting loader. If Wizard asks for a power cycle anyway, unplug the other servos first. At power-up every servo's loader listens, so the recovery could reach all of them. The recovery takes about 16 s.
+   No power cycle is needed: Wizard finds the waiting loader. Wizard still shows its usual "turn the power off and on" message; wait a few seconds instead, and the progress bar starts. If nothing starts and you do power-cycle, unplug the other servos first. At power-up every servo's loader listens, so the recovery could reach all of them. The recovery takes about 16 s.
 
    It resets the stock settings to factory defaults (ID 1, 57600 baud, return delay 250, position mode) and leaves the factory calibration untouched.
 3. **Restore the recorded settings.**

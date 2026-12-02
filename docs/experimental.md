@@ -1,6 +1,10 @@
 # Experimental: flash-all and uninstall
 
-> **Experimental.** `openxl330 experimental flash-all` has installed a six-servo arm from stock: V52 at 2 Mbaud, on a U2D2, with every bystander check unchanged. The steps behind uninstall were tested on one bench with two XL330-M288 servos, using prototype scripts. The uninstall commands themselves have so far been tested only against the simulated bus (macOS, November 2026). Read the limits below before using them, and please share receipts and reports.
+> **Experimental.** Both directions have run on real servos (macOS, November 2026):
+> - `openxl330 experimental flash-all` has installed six-servo arms from stock twice: from V52 at 2 Mbaud on a U2D2, and from V53 at 1 Mbaud on a BusLinker.
+> - The route back to stock (`uninstall`, Dynamixel Wizard's Firmware Recovery without a power cycle, then `uninstall-restore`) has run on the same six servos, each one converted with the other five on the bus.
+>
+> Read the limits below before using them, and please share receipts and reports.
 
 Two commands are covered here:
 
@@ -46,6 +50,8 @@ What the bench showed:
 - **The loader entry only reaches its target.** It is addressed to one ID, so the other servos stay in their applications.
 - **Firmware Recovery works without a power cycle.** Wizard picked up a servo waiting in its loader three times, each time with the other servo on the bus. An openxl330 servo on the bus at 1 Mbaud only counted framing errors, and a stock servo at 57600 was unchanged.
 - **Recovery leaves the calibration alone.** After it, the factory calibration page was byte-identical to the first-install backup. Stock position readings matched openxl330's.
+- **Six servos, both directions.** All six servos of one arm went back to stock V53, one at a time, with the other five connected: openxl330 servos and already-converted stock servos, all at 1 Mbaud. `uninstall-restore` wrote back each ID and 1 Mbaud, and each servo's stock position reading matched what openxl330 had read. flash-all then reinstalled all six in 96 s.
+- **One stock bystander warning.** During that flash-all, a stock V53 servo waiting at 1 Mbaud with torque OFF read a different RAM byte 116 (the low byte of Goal Position) after two other servos' installs. flash-all reports it as a warning: `RAM byte(s) [116] read differently after the install`. It is RAM only and the servo's EEPROM was unchanged. That servo was installed next. If a stock servo stays on stock after a flash-all, set its Goal Position before you enable its torque.
 
 Not covered yet:
 

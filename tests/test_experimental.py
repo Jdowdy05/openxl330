@@ -14,7 +14,7 @@ from conftest import make_bus
 
 from openxl330 import Bus, Calibration
 from openxl330 import experimental as X
-from openxl330 import install
+from openxl330 import images, install
 from openxl330.cli import main
 from openxl330.errors import InstallError, InvalidArgument, Rejected
 from openxl330.sim import SimPort, SimServo, default_eeprom
@@ -282,6 +282,8 @@ def test_cli_flash_all_shows_the_plan_and_installs(monkeypatch, capsys):
     assert main(["--sim", "2", "experimental", "flash-all"]) == 0
     out, err = capsys.readouterr()
     assert "EXPERIMENTAL" in err and "ID 2: stock V53 at 57600 baud -> install" in err and "ID 3: stock V53" in err
+    default = images.release_for(1200, "performance")
+    assert f"-> install {default}," in err and "install None" not in err     # the plan names the default release
     assert (a.mode, b.mode) == ("app", "app")
     rows = [line.split()[0] for line in out.splitlines()[1:]]
     assert rows == ["2", "3"] and "ID 3 unchanged" in out

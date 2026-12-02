@@ -31,7 +31,8 @@ openxl330 is a Python library and a command-line tool. A graphical setup tool is
 
 - **Supply voltage:** ROBOTIS rates the XL330 to about 6 V. Release 17 lets the upper limit go to 8.0 V and has no duty cap, so above 6 V the motor sees the full supply at full duty.
 - **Model:** the XL330-M288 is supported; the XL330-M077 is a beta with assumed constants. See [servo models](models.md).
-- **Qualified so far:** macOS with BusLinker and U2D2 adapters. Linux and Windows are expected to work but are not yet hardware-tested.
-- **Not yet done:** a physical check of the 65 °C shutoff. See the README for the current status.
+- **Qualified so far:** macOS with BusLinker and U2D2 adapters. Release 17 has run on a six-servo XL330-M288 arm: 100 Hz motion, grouped reads and writes, the raw torque command, an over-the-bus ID change, and flash-all and back to stock. Linux and Windows are expected to work but are not yet hardware-tested.
+- **Not yet done:** a physical check of the 65 °C shutoff, sensor reacquire, and armed operation between 7 and 8 V. See the README for the current status.
+- **Voltage check on a single reading:** the supply-voltage trip (outside 3.5–8.0 V) acts on one supply reading. On a long daisy chain with thin power cables, fast current reversals can briefly push the supply at the far servos outside that window (a dip or a spike), and they turn OFF with a `voltage` fault. On our arm the firmware did not record which bound tripped. Keep the power wiring short and thick, or feed power closer to the far end of the chain.
 - **Experimental:** `flash-all` and the route back to stock firmware. See [experimental commands](experimental.md) and [returning to stock firmware](returning-to-stock.md).
 - **Torque estimates:** these are model-based estimates, not measurements. See the [torque guide](torque.md) for their accuracy.

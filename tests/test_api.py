@@ -113,7 +113,7 @@ def writes_to(port, address):
 
 # ---------------------------------------------------------------------------------------------- package surface
 def test_package_exports():
-    assert openxl330.__version__ == "0.2.0"
+    assert openxl330.__version__ == "0.2.1"
     for name in ("Bus", "Servo", "Group", "State", "Status", "ServoInfo", "Calibration", "Error", "InvalidArgument",
                  "Refused", "BusUncertain", "NoReply", "Rejected", "NotSupported", "NotEnabled", "Faulted",
                  "InstallError", "UntestedServo", "UnsupportedServo", "NoServosFound", "CalibrationError",

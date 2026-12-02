@@ -2,7 +2,7 @@
 
 This folder is the source of the firmware the Python package bundles: release 17, register map ABI 5. Its source ID is `0x77e22d48`, the first four bytes of the source tree hash in [SOURCES.md](SOURCES.md). It is open-source under the MIT licence ([LICENSE](LICENSE)). `firmware/bam_native.c` adapts code from BAM under Apache-2.0: see [NOTICE](NOTICE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt).
 
-> **Not yet run on hardware.** fast17's new features are verified in the native tests and in simulation only: the ID change over the bus, sensor reacquire, and the voltage warning and switch. The XL330-M077 images are a beta, with constants estimated from the gear ratio ([docs/M077_BETA.md](docs/M077_BETA.md)).
+> **Hardware status.** fast17 has run on a six-servo XL330-M288 arm: motion at 100 Hz, grouped reads and writes, the raw torque command, an over-the-bus ID change across a power cycle, and installation from stock and back. Not yet run on hardware: sensor reacquire after an encoder dropout, armed operation between 7 and 8 V, and the XL330-M077 images, which are a beta with constants estimated from the gear ratio ([docs/M077_BETA.md](docs/M077_BETA.md)).
 
 ## Build
 
