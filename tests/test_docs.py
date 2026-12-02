@@ -15,7 +15,7 @@ from openxl330 import bus as bus_module
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ("scan.py", "install_one.py", "arm_six.py", "read_torque.py", "calibrate.py", "first_run.py",
-            "gripper.py")
+            "gripper.py", "gravity_teach.py")
 
 
 @pytest.fixture

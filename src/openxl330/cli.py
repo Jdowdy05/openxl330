@@ -507,9 +507,10 @@ def _confirm_experimental(args):
 def _confirm_plan(args, plan):
     """flash-all: show the plan (stderr), then ask once (a real run in a terminal; --yes and --sim skip it)."""
     print("Plan:", file=sys.stderr)
+    release = args.release or images.release_for(install.SUPPORTED_MODEL, args.variant or "performance")
     for s in plan["stock"]:
         note = " (untested stock version)" if s["untested"] else ""
-        print(f"  ID {s['id']}: stock V{s['firmware']} at {s['baud']} baud -> install {args.release}, keeps ID "
+        print(f"  ID {s['id']}: stock V{s['firmware']} at {s['baud']} baud -> install {release}, keeps ID "
               f"{s['id']}, starts at {APP_BAUD} baud{note}", file=sys.stderr)
     for s in plan["fw231"]:
         print(f"  ID {s['id']}: openxl330 firmware at {s['baud']} baud -> skip", file=sys.stderr)
