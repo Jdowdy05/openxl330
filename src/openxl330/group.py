@@ -11,13 +11,14 @@ import struct
 from collections.abc import Iterable, Mapping, Set
 
 from .errors import PROTOCOL_ERRORS, BusUncertain, Error, InvalidArgument, NoReply, Refused, Rejected, UnsupportedServo
-from .registers import (COMP, GAINS, HEARTBEAT, LEASE, LED, MOTION, PD_CONFIG_READ, POSITION, SNAPSHOT, STATUS,
+from .registers import (COMP, GAINS, HEARTBEAT, LEASE, LED, MOTION, PD_CONFIG_READ, POSITION, PROTECT_READ, SNAPSHOT, STATUS,
                         STATUS_CONTROL, TARGET, TORQUE, TORQUE_RAW, TORQUE_RELEASE, decode_control_status, decode_drive,
                         encode_gains, encode_lease, encode_target, encode_torque)
 from .servo import (Servo, arm, check_arm_status, check_config_gains, check_direction, check_gains, check_move,
                     check_torque, check_zero, drive_of, emergency_note, ids_text, lease_ms, not_configured, not_enabled,
                     refused_while_enabled, require_torque_command, targets_rejected, to_counts, to_state, to_status,
-                    write_config, model_of)
+                    write_config, model_of, KEEP, check_compensation, protection_words, to_compensation, to_pd_config,
+                    to_protections, write_protections)
 from .wire import SYNC_WRITE_SETTLE_S
 
 
@@ -126,6 +127,20 @@ class Group:
     def lease_status(self) -> dict:
         return {i: s.lease_status() for i, s in self._servos.items()}
 
+    def protections(self) -> dict:
+        """{id: Protections} from ONE Sync Read of 848 (Servo.protections)."""
+        return group_rows(self._ready_wire(), self._ids, PROTECT_READ, lambda i, raw: to_protections(raw))
+
+    def compensation(self) -> dict:
+        """{id: Compensation} from ONE Sync Read of 324 (Servo.compensation)."""
+        return group_rows(self._ready_wire(), self._ids, COMP, lambda i, raw: to_compensation(raw))
+
+    def pd_config(self) -> dict:
+        """{id: PDConfig} from one Sync Read of 704 and one of 324 (Servo.pd_config)."""
+        wire = self._ready_wire()
+        comp = group_rows(wire, self._ids, COMP, lambda i, raw: raw)
+        return group_rows(wire, self._ids, PD_CONFIG_READ, lambda i, raw: to_pd_config(raw, comp[i]))
+
     def diagnostics(self) -> dict:
         return {i: s.diagnostics() for i, s in self._servos.items()}
 
@@ -231,6 +246,39 @@ class Group:
         compensation = group_rows(wire, self._ids, COMP, lambda i, raw: raw)
         config = group_rows(wire, self._ids, PD_CONFIG_READ, lambda i, raw: raw)
         return {i: write_config(wire, i, kp, kd, compensation[i], config[i], model_of(self._infos[i])) for i in self._ids}
+
+    def set_protections(self, settings) -> None:
+        """Servo.set_protections for the members named in `settings` {id: dict(current_a=..., temperature_c=...,
+        voltage_max_v=...)}, one acknowledged write each. Every argument is checked and every named member must be OFF
+        before anything is written (Refused names the enabled ones)."""
+        ids = _members(self, settings, 'protections')
+        changes = {}
+        for i in ids:
+            if not isinstance(settings[i], Mapping):
+                raise InvalidArgument(f'protections for ID {i}: use a dict such as {{"temperature_c": 60}}, not '
+                                      f'{settings[i]!r}')
+            unknown = set(settings[i]) - {'current_a', 'temperature_c', 'voltage_max_v'}
+            if unknown:
+                raise InvalidArgument(f'protections for ID {i}: unknown {sorted(unknown)}; use current_a, '
+                                      f'temperature_c, voltage_max_v')
+            changes[i] = protection_words(**settings[i])
+        wire = self._ready_wire(ids)
+        st = group_rows(wire, ids, STATUS_CONTROL, lambda i, raw: decode_control_status(raw))
+        on = [i for i in ids if st[i]['enabled']]
+        if on:
+            raise refused_while_enabled(on, 'protections not written')
+        for i in ids:
+            if changes[i]:
+                write_protections(wire, i, changes[i])
+
+    def set_compensation(self, compensations) -> None:
+        """Servo.set_compensation for the members named in {id: Compensation}, one acknowledged write each, after
+        every value is checked."""
+        ids = _members(self, compensations, 'compensation')
+        data = {i: check_compensation(compensations[i]) for i in ids}
+        wire = self._ready_wire(ids)
+        for i in ids:
+            wire.write(i, COMP[0], data[i])
 
     def move(self, targets, duration=0.0, profile='quintic', units='rad', verify=True, *,
              settle_s=SYNC_WRITE_SETTLE_S):

@@ -30,6 +30,9 @@ BROADCAST = 0xFE
 LOADER_BAUD = 57_600
 APP_BAUD = 1_000_000
 SYNC_WRITE_SETTLE_S = 0.002
+PING_SLOT_S = 0.003                  # broadcast ping: each ID answers ID x 3 ms after the request
+PING_REPLY_BYTES = 14
+SWEEP_TIMEOUT_S = 0.03               # census fallback: per-ID unicast ping timeout (plus the wire time)
 _PROGRAM_BYTES = 0xE000 - 0x4000    # the program region 0x08004000..0x0800DFFF: the most an upload may hold
 _LOADER_END = 0x08004000             # the retained loader is 0x08000000..0x08003FFF
 
@@ -329,6 +332,21 @@ class Wire:
             raise self._still_latched()
         self._port_baud(bps)
 
+    def try_baud(self, bps) -> bool:
+        """Set the host baud if the adapter takes it: True. False when the adapter refuses that rate: the host goes back
+        to its previous rate and the latch the refusal set is cleared (nothing was sent). Raises while already latched."""
+        if self.uncertain:
+            raise self._still_latched()
+        here = self.port.baudrate
+        try:
+            self._port_baud(bps)
+            return True
+        except BusUncertain:
+            pass
+        self._port_baud(here)
+        self.reset()
+        return False
+
     def restore_baud(self, bps):
         """Set the host baud even while latched, to put the host back where it was after a failed sequence. Nothing is
         sent and the latch stays; a failure latches (BusUncertain)."""
@@ -412,11 +430,16 @@ class Wire:
     def _byte_s(self):
         return 10.0 / self.port.baudrate
 
+    def _wire_s(self, nbytes):
+        """Seconds `nbytes` take on the wire at the host baud: every reply deadline adds the request's and the reply's
+        wire time to its timeout (at 9600 a 256-byte read alone takes 0.28 s)."""
+        return nbytes * self._byte_s()
+
     # ------------------------------------------------------------ application
     def ping(self, servo_id, timeout=0.1):
         _seconds(timeout, 'ping timeout')
         self._send(framing.frame(0, _unicast_id(servo_id), 1))
-        st = self._collect([servo_id], timeout)[servo_id]
+        st = self._collect([servo_id], timeout + self._wire_s(10 + 14))[servo_id]
         data = self._checked(st, 3)
         model, fw = struct.unpack('<HB', data)
         return dict(model=model, firmware=fw, alert=bool(st['error'] & 0x80))
@@ -432,7 +455,8 @@ class Wire:
             raise InvalidArgument('scan max_id must be an integer from 0 to 252')
         _seconds(settle, 'scan settle', allow_zero=True)
         self._send(framing.frame(0, BROADCAST, 1))
-        buf, found, deadline = bytearray(), {}, self.clock() + (max_id + 1) * 0.003 + settle
+        buf, found = bytearray(), {}
+        deadline = self.clock() + (max_id + 1) * 0.003 + settle + self._wire_s(10 + 14)
         while self.clock() < deadline:
             part = self._read(max(1, min(self._waiting(), 4096)))
             if part:
@@ -461,16 +485,43 @@ class Wire:
                         'connect the servos one at a time and give each its own ID, then reopen the port')
         return found
 
+    def census(self, max_id=252, sweep_timeout=SWEEP_TIMEOUT_S):
+        """scan(), safe at every rate: {id: dict(model, firmware, alert[, error])}. Where a ping reply outlasts the 3 ms
+        ID slot (14 bytes: below about 47 kbaud, so at 9600) replies from IDs less than five apart overlap, and a
+        broadcast that collides there is followed, once its slots have passed and the line is quiet, by a unicast ping
+        to every ID 0..max_id (about 15 s at 9600). At faster rates a collision means duplicate IDs: it latches as in
+        scan()."""
+        _seconds(sweep_timeout, 'census sweep timeout')
+        start = self.clock()
+        try:
+            return self.scan(max_id)
+        except BusUncertain:
+            if self._wire_s(PING_REPLY_BYTES) <= PING_SLOT_S:
+                raise
+        self.sleep(max(0.0, start + (max_id + 1) * PING_SLOT_S + self._wire_s(10 + PING_REPLY_BYTES) - self.clock()))
+        self.reset()
+        self._event('census_sweep', max_id=max_id)
+        found = {}
+        for servo_id in range(max_id + 1):
+            try:
+                found[servo_id] = self.ping(servo_id, timeout=sweep_timeout)
+            except NoReply:
+                pass
+            except Rejected as e:
+                found[servo_id] = dict(model=None, firmware=None, alert=False, error=e.error, data=e.data.hex())
+        return found
+
     def read(self, servo_id, address, size, timeout=0.1):
         _seconds(timeout, 'read timeout')
         self._send(framing.frame(0, _unicast_id(servo_id), 2, _pack('<HH', address, size)))
-        return self._checked(self._collect([servo_id], timeout)[servo_id], size)
+        return self._checked(self._collect([servo_id], timeout + self._wire_s(14 + 11 + size))[servo_id], size)
 
     def write(self, servo_id, address, data, timeout=0.1):
         """Returns True when the reply carried the alert bit (a fault is latched)."""
         _seconds(timeout, 'write timeout')
-        self._send(framing.frame(0, _unicast_id(servo_id), 3, _pack('<H', address) + _payload(data)))
-        st = self._collect([servo_id], timeout)[servo_id]
+        raw = framing.frame(0, _unicast_id(servo_id), 3, _pack('<H', address) + _payload(data))
+        self._send(raw)
+        st = self._collect([servo_id], timeout + self._wire_s(len(raw) + 11))[servo_id]
         self._checked(st, 0)
         return bool(st['error'] & 0x80)
 
@@ -535,16 +586,18 @@ class Wire:
                 pass
 
     def write_broadcast(self, address, data):
-        data = _payload(data)
-        self._send(framing.frame(0, BROADCAST, 3, _pack('<H', address) + data))
-        self.sleep(len(data) * self._byte_s() + 0.002)
+        raw = framing.frame(0, BROADCAST, 3, _pack('<H', address) + _payload(data))
+        self._send(raw)
+        self.sleep(len(raw) * self._byte_s() + 0.002)          # the whole frame is on the wire before anything else
 
     def sync_read(self, ids, address, size, timeout=None):
         ids = _group_ids(ids, 'sync read')
         if timeout is not None:
             _seconds(timeout, 'sync read timeout')
-        self._send(framing.frame(0, BROADCAST, 0x82, _pack('<HH', address, size) + bytes(ids)))
-        timeout = timeout if timeout is not None else 0.05 + len(ids) * ((11 + size + size // 3) * self._byte_s() + 0.0006)
+        request = framing.frame(0, BROADCAST, 0x82, _pack('<HH', address, size) + bytes(ids))
+        self._send(request)
+        timeout = (timeout if timeout is not None else
+                   0.05 + len(ids) * ((11 + size + size // 3) * self._byte_s() + 0.0006)) + self._wire_s(len(request))
         got = self._collect(ids, timeout)
         return {i: self._checked(st, size) for i, st in got.items()}
 
@@ -561,8 +614,10 @@ class Wire:
             _seconds(timeout, 'fast sync read timeout')
         seg, n = size + 4, len(ids)
         total, length = 8 + n * seg, 1 + n * seg
-        self._send(framing.frame(0, BROADCAST, 0x8A, _pack('<HH', address, size) + bytes(ids)))
-        timeout = timeout if timeout is not None else 0.05 + n * (seg * self._byte_s() + 0.0006) + 8 * self._byte_s()
+        request = framing.frame(0, BROADCAST, 0x8A, _pack('<HH', address, size) + bytes(ids))
+        self._send(request)
+        timeout = (timeout if timeout is not None else 0.05 + n * (seg * self._byte_s() + 0.0006) + 8 * self._byte_s()
+                   ) + self._wire_s(len(request))
         buf, deadline = bytearray(), self.clock() + timeout
         while len(buf) < total and self.clock() < deadline:
             part = self._read(max(1, min(self._waiting(), total - len(buf))))
@@ -631,8 +686,10 @@ class Wire:
             raise InvalidArgument('bulk read rows are (id, address, size)')
         ids = _group_ids([r[0] for r in rows], 'bulk read')
         body = b''.join(_pack('<BHH', *r) for r in rows)
-        self._send(framing.frame(0, BROADCAST, 0x92, body))
-        timeout = timeout if timeout is not None else 0.05 + sum((11 + n + n // 3) * self._byte_s() + 0.0006 for _, _, n in rows)
+        request = framing.frame(0, BROADCAST, 0x92, body)
+        self._send(request)
+        timeout = (timeout if timeout is not None else
+                   0.05 + sum((11 + n + n // 3) * self._byte_s() + 0.0006 for _, _, n in rows)) + self._wire_s(len(request))
         got = self._collect(ids, timeout)
         return {i: self._checked(got[i], n) for i, _, n in rows}
 
@@ -664,13 +721,14 @@ class Wire:
         """0x08 Reboot. FW231 resets back into the application. After the ACK the resetting servo may put
         loader output on the line, so the Wire drains for `settle` seconds instead of treating it as unknown
         framing. Returns the drained byte count. Send nothing else on the bus during that window. The servo
-        restarts at 1 Mbaud (and moves to its start-up baud after 1.5 s unless it hears a 1-Mbaud frame); the
-        host baud is NOT changed here, so on a bus running faster the caller must talk to it at 1 Mbaud inside
-        that window."""
+        restarts at 1 Mbaud and moves to its start-up baud once its window closes: 200 ms on release 18, where
+        only a PING to its ID or a broadcast PING keeps it at 1 Mbaud; 1.5 s on older releases, where any
+        1-Mbaud frame does. The host baud is NOT changed here (Servo.reboot meets the servo at its start-up
+        rate)."""
         _seconds(timeout, 'reboot timeout')
         _seconds(settle, 'reboot settle')
         self._send(framing.frame(0, _unicast_id(servo_id), 8))
-        buf, deadline, st = bytearray(), self.clock() + timeout, None
+        buf, deadline, st = bytearray(), self.clock() + timeout + self._wire_s(10 + 11), None
         while st is None and self.clock() < deadline:
             part = self._read(max(1, min(self._waiting(), 4096)))
             if part:
@@ -733,7 +791,7 @@ class Wire:
         on it except a recovery with a fresh prompt."""
         transition = self._f9(servo_id)
         self._port_baud(LOADER_BAUD)
-        Loader(self, transition)._wait_text(b'RDP : Yes\r\n', 256, prefix_ok=True)   # early bytes may be garbled
+        Loader(self, transition)._wait_text(_BANNER, 256, prefix_ok=True, tail=_BANNER_TAIL)
 
     def _f9(self, servo_id):
         """F9 to one servo and its acknowledgement (enter_loader's first half). Returns the bytes received after the
@@ -777,6 +835,12 @@ def _upload_plan(encoded):
     return requests, progress, framing.crc16(encoded)
 
 
+# The loader banner's last line, after at most 256 other bytes. Its first bytes may be garbled by the host's switch to
+# 57600 (a U2D2 on macOS once kept only the tail "Yes\r\n"): a quiet line ending in that tail then counts as the
+# banner, and the '#' prompt is tried once, as `recover --loader-fresh` does. No '#' echo still latches.
+_BANNER, _BANNER_TAIL = b'RDP : Yes\r\n', b'Yes\r\n'
+
+
 class Loader:
     """Retained ROBOTIS loader (version 6): frames use reserved 10, broadcast ID 254, replies ID 252.
     Only ONE servo may be in the loader on a shared bus (they all answer ID 254)."""
@@ -786,13 +850,16 @@ class Loader:
         self.started = self.verified = False
         self._fa_length = None          # set by upload() for its own CRC check only (see _fa)
 
-    def _wait_text(self, token, limit, timeout=0.7, prefix_ok=False):
+    def _wait_text(self, token, limit, timeout=0.7, prefix_ok=False, tail=None):
+        """Wait for `token` as the last bytes received, after at most `limit` other bytes (only if prefix_ok). `tail`:
+        if the token never arrives but, at the timeout, the line is quiet and the bytes received (within the bound)
+        END with `tail`, return as if it had arrived (its head was garbled) and log a 'loader_banner_tail' event."""
         b = self.bus
         deadline = b.clock() + timeout
         while b.clock() < deadline:
             if token in self.transition:
-                prefix, _, tail = self.transition.partition(token)
-                if tail or b._waiting():
+                prefix, _, after = self.transition.partition(token)
+                if after or b._waiting():
                     b._latch('bytes after loader token')
                 if prefix and not prefix_ok:
                     b._latch('unexpected loader prefix ' + bytes(prefix).hex())
@@ -806,6 +873,11 @@ class Loader:
             if part:
                 b._event('rx', hex=part.hex())
                 self.transition.extend(part)
+        if (tail and self.transition.endswith(tail) and len(self.transition) <= limit + len(token)
+                and not b._waiting()):
+            b._event('loader_banner_tail', hex=bytes(self.transition).hex())
+            self.transition.clear()
+            return
         b._latch('missing loader token ' + repr(token))
 
     def _prompt(self):
@@ -819,7 +891,7 @@ class Loader:
 
     def handshake(self):
         b = self.bus
-        self._wait_text(b'RDP : Yes\r\n', 256, prefix_ok=True)   # early banner bytes may be garbled
+        self._wait_text(_BANNER, 256, prefix_ok=True, tail=_BANNER_TAIL)
         self._prompt()
         if self._exchange(framing.frame(10, 254, 0xF1), 1)['data'] != b'\x06':
             b._latch('retained loader is not version 6')

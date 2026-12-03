@@ -26,6 +26,9 @@ typedef struct {
  * If both banks carry the ABAB header, the first bank (0x0800F000) is used.
  * Torn/malformed selected records fail closed; ready remains false. */
 bool xl330_nv_open(xl330_nv_snapshot *snapshot,const uint8_t *nvm,size_t size);
+/* Boot fast path. The destination must be zero-initialized. A nonnull page
+ * must point to at least 4096 readable bytes. Null pages fail closed. */
+bool xl330_nv_open_zeroed_page(xl330_nv_snapshot *snapshot, const uint8_t *page);
 /* Stock lookup: missing key returns zero; present bitmap distinguishes it. */
 bool xl330_nv_get(const xl330_nv_snapshot *snapshot,uint8_t key,uint8_t *value);
 /* Requires every returned field's bytes to exist and legal mode/drive/id/baud.

@@ -27,6 +27,9 @@ typedef struct {
 } xl330_position_tracker;
 
 bool xl330_calibration_load(xl330_calibration *cal, const uint8_t *nvm, size_t size);
+/* Boot fast path. The destination must be zero-initialized. A nonnull page
+ * must point to at least 4096 readable bytes. Null pages fail closed. */
+bool xl330_calibration_load_zeroed_page(xl330_calibration *calibration, const uint8_t *page);
 /* Piecewise-linear integer mapping over the calibration knots; reproduces the positions the stock firmware reports,
  * extended to non-overflowing int64_t. */
 bool xl330_calibration_map(const xl330_calibration *cal, int64_t uncorrected,

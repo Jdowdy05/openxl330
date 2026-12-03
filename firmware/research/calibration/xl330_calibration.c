@@ -1,8 +1,8 @@
 #include "xl330_calibration.h"
 #include <limits.h>
 
-static uint16_t read16(const uint8_t *p, size_t offset) {
-    return (uint16_t)((uint16_t)p[offset] | (uint16_t)((uint16_t)p[offset+1] << 8));
+static uint16_t read16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8));
 }
 static int16_t signed16(uint16_t x) {
     return (int16_t)(x < 32768u ? (int32_t)x : (int32_t)x - 65536);
@@ -19,28 +19,35 @@ static bool add_checked(int64_t a, int64_t b, int64_t *result) {
 bool xl330_calibration_load(xl330_calibration *c, const uint8_t *p, size_t size) {
     if (!c) return false;
     *c=(xl330_calibration){0};
-    if (!p || size < 4096) return false;
-    const uint16_t alternative_origin=read16(p,0x008), dense_origin=read16(p,0x810);
-    size_t table;
+    return size>=4096 && xl330_calibration_load_zeroed_page(c,p);
+}
+
+bool xl330_calibration_load_zeroed_page(xl330_calibration *c, const uint8_t *p) {
+    if (!p) return false;
+    const uint16_t alternative_origin=read16(p+0x008), dense_origin=read16(p+0x810);
+    unsigned segments;
+    const uint8_t *table;
     if (alternative_origin < 4095u) {
-        c->segments=4;
-        c->origin=alternative_origin;
-        if (dense_origin < 4095u) c->origin=(uint16_t)((c->origin+dense_origin)&4095u);
-        table=0x008;
+        segments=4;
+        c->origin=(uint16_t)((alternative_origin+(dense_origin < 4095u ? dense_origin : 0u))&4095u);
+        table=p+0x008;
     } else {
-        if (dense_origin > 4095u || (read16(p,0x800)&255u) != 2u) return false;
-        c->segments=64;
+        if (dense_origin > 4095u || p[0x800] != 2u) return false;
+        segments=64;
         c->origin=dense_origin;
-        table=0x810;
+        table=p+0x810;
     }
-    c->knots[c->segments]=4096;
-    for (unsigned i=1;i<c->segments;++i) {
-        c->knots[i]=read16(p,table+8u*(c->segments-i));
+    c->segments=(uint8_t)segments;
+    c->knots[segments]=4096;
+    const uint8_t *entry=table+8u*segments;
+    for (unsigned i=1;i<segments;++i) {
+        entry-=8;
+        c->knots[i]=read16(entry);
         if (c->knots[i] <= c->knots[i-1] || c->knots[i] >= 4096u) return false;
     }
-    c->auxiliary_e808=signed16(read16(p,0x808));
-    const int16_t trim=signed16(read16(p,0xA10));
-    if (read16(p,0xA18)==0 && trim>=-600 && trim<=600) c->timing_trim=trim;
+    c->auxiliary_e808=signed16(read16(p+0x808));
+    const int16_t trim=signed16(read16(p+0xA10));
+    if (read16(p+0xA18)==0 && (unsigned)(trim+600)<=1200u) c->timing_trim=trim;
     c->ready=true;
     return true;
 }

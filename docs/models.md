@@ -29,7 +29,7 @@ The published figures do not quite agree with that scaling. The no-load speeds d
 
 ## Rules
 
-- **Installing** on a stock XL330-M077 needs `--beta` (CLI) or `allow_beta=True` (`install.from_stock`, `install.update`). The installer then picks its image, `fw231-comp2-fast17-m077` (or `-m077-log` with `--variant logging`). An image built for the other model is refused before anything is written. **None of these images has run on an XL330-M077 yet.**
+- **Installing** on a stock XL330-M077 needs `--beta` (CLI) or `allow_beta=True` (`install.from_stock`, `install.update`). The installer then picks its image, `fw231-comp2-fast18-m077` (or `-m077-log` with `--variant logging`). An image built for the other model is refused before anything is written. **None of these images has run on an XL330-M077 yet.**
 - **No stock version of the XL330-M077 is proven.** With `--beta`, its stock firmware counts as untested: the receipt records it, and `--allow-untested` is not needed as well.
 - **Images and models must match.** The bus refuses an XL330-M077 running an XL330-M288 image, or the reverse, because their torque constants differ by about 3.7×. Releases before 17 report model 1200 on every servo. Their firmware refuses to arm on an XL330-M077.
 - **`ServoInfo.beta`** is `True` for a servo of a beta model.

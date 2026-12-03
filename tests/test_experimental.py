@@ -193,6 +193,26 @@ def test_uninstall_prepare_records_settings_and_leaves_the_loader_waiting(sim_bu
     assert "Firmware Recovery" in out["next"] and len(f9_frames(port)) == 1
 
 
+# Recorded on a U2D2 on macOS: only the banner's tail "Yes\r\n" survived the host's switch to 57,600 baud.
+GARBLED_BANNER = bytes.fromhex("00" * 38 + "0582828202f281c1c2c1e28282fa9b326565d44818242a5154489d905965730d0a")
+
+
+@pytest.mark.parametrize("banner, ok", [(GARBLED_BANNER, True), (GARBLED_BANNER + b"\x00", False)],
+                         ids=["tail intact", "bytes after the tail"])
+def test_uninstall_prepare_accepts_a_garbled_banner_only_with_its_tail(sim_bus, records, banner, ok):
+    """The loader is left at its first prompt either way; nothing is sent to it."""
+    s = _ours(sim_bus, records, 2, 7)
+    s.banner_wire = banner
+    wire, port = sim_bus([s], APP_BAUD)
+    if ok:
+        assert "Firmware Recovery" in X.uninstall_prepare(wire, servo_id=2, records=records)["next"]
+    else:
+        with pytest.raises(InstallError):
+            X.uninstall_prepare(wire, servo_id=2, records=records)
+    assert s.mode == "loader" and s.loader_text == "banner" and wire.loader_possible
+    assert not [d for _, d in port.tx_log if d == b"#"]
+
+
 def test_uninstall_prepare_refuses_an_id1_clash_at_57600(sim_bus, records):
     ours = _ours(sim_bus, records, 2, 7)
     other = stock(1, seed=9)

@@ -26,7 +26,7 @@ python examples/gripper.py --sim 6
 
 ## Connect installed servos
 
-Follow [wiring](wiring.md) and [adapter setup](adapters.md). Give each servo its own ID using Dynamixel Wizard while it still runs stock firmware, then follow the [installation guide](install.md) for each device. All installed servos start at 1 Mbaud.
+Follow [wiring](wiring.md) and [adapter setup](adapters.md). Give each servo its own ID using Dynamixel Wizard while it still runs stock firmware, then follow the [installation guide](install.md) for each device. All installed servos start at 1 Mbaud unless you save another start-up rate.
 
 ```sh
 openxl330 ports
@@ -63,6 +63,6 @@ openxl330 set-baud --port /dev/ttyUSB0 --to 2000000
 openxl330 status --port /dev/ttyUSB0 --baud 2000000 --ids 1-6
 ```
 
-The rate change checks for overlapping IDs at the destination. After a successful change it reminds you to pass `--baud` with the new rate on later commands. Review any missing confirmations before issuing more commands. To go back to 1 Mbaud, pass `--baud 2000000 --to 1000000` to `set-baud`, or power-cycle the servos. Reconfirm the live baud and torque state after a power cycle.
+The rate change checks for overlapping IDs at the destination. After a successful change it reminds you to pass `--baud` with the new rate on later commands. Review any missing confirmations before issuing more commands. To go back to 1 Mbaud, pass `--baud 2000000 --to 1000000` to `set-baud`, or power-cycle the servos. Add `--save` to keep the new rate after a power cycle (release 18; see [keep a baud rate after power-off](install.md#keep-a-baud-rate-after-power-off)). Reconfirm the live baud and torque state after a power cycle.
 
 With the mechanism supported and torque OFF, bring a joint to its reference angle and use `openxl330 calibrate --port /dev/ttyUSB0 --id 1 --zero-here`. Add `--direction -1` if positive motion should be reversed. To restore the default center count and direction in the host calibration file, use `openxl330 calibrate --id 1 --reset`. Reset works without connecting the servo. Calibration changes how the host interprets that ID. The servo’s nonvolatile data stays as it was. See [calibration and control](api.md).

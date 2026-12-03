@@ -96,7 +96,7 @@ def test_install_stock_m077_with_beta_refuses_an_m288_release(sim_bus, records):
     wire, port = sim_bus([s], LOADER_BAUD)
     with pytest.raises(UnsupportedServo) as e:
         install.from_stock(wire, allow_beta=True, release=RELEASE.name, records=records)
-    assert 'XL330-M077' in str(e.value) and RELEASE.name in str(e.value) and 'fw231-comp2-fast17-m077' in str(e.value)
+    assert 'XL330-M077' in str(e.value) and RELEASE.name in str(e.value) and 'fw231-comp2-fast18-m077' in str(e.value)
     assert tx_frames(port, 0xF9) == [] and s.mode == 'stock'
 
 

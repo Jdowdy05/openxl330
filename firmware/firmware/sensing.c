@@ -182,39 +182,43 @@ static bool wait_register(uintptr_t address, uint32_t mask, bool set,
 
 bool sensing_init(void)
 {
+    const uintptr_t rcc_base = boot_peripheral_base(RCC);
+    const uintptr_t gpiob_base = boot_peripheral_base(GPIOB);
+    const uintptr_t adc1_base = boot_peripheral_base(ADC1);
+
     initialized = false;
     adc_usable = false;
     adc_cache_invalidate();
     sensor_conf_saved = false;
     sensor_conf_original = 0;
     last_faults = 0;
-    modify(RCC + 0x34, 0, 3); /* GPIOA/B only. */
-    (void)hw_read32(RCC + 0x34);
-    modify(RCC + 0x3c, 0, I2C_CLOCK);
+    modify(rcc_base + 0x34, 0, 3); /* GPIOA/B only. */
+    (void)hw_read32(rcc_base + 0x34);
+    modify(rcc_base + 0x3c, 0, I2C_CLOCK);
 #if SENSING_FAST_I2C
-    modify(RCC + 0x40, 0, ADC_CLOCK | 1u); /* ADC and SYSCFG clocks. */
-    (void)hw_read32(RCC + 0x40);
-    modify(RCC + 0x54, 0x3000u, 0u); /* I2C1 kernel=PCLK64. */
+    modify(rcc_base + 0x40, 0, ADC_CLOCK | 1u); /* ADC and SYSCFG clocks. */
+    (void)hw_read32(rcc_base + 0x40);
+    modify(rcc_base + 0x54, 0x3000u, 0u); /* I2C1 kernel=PCLK64. */
     modify(SYSCFG, 0u, 0x30000u); /* PB6/PB7 Fm+ drive only; preserve other pins. */
 #else
-    modify(RCC + 0x40, 0, ADC_CLOCK);
-    (void)hw_read32(RCC + 0x40);
-    modify(RCC + 0x54, 0x3000u, 0x2000u); /* I2C1 kernel=HSI16, independent of PLL64. */
+    modify(rcc_base + 0x40, 0, ADC_CLOCK);
+    (void)hw_read32(rcc_base + 0x40);
+    modify(rcc_base + 0x54, 0x3000u, 0x2000u); /* I2C1 kernel=HSI16, independent of PLL64. */
 #endif
 
     /* Configure electrical properties before connecting alternate outputs. */
-    modify(GPIOB + 4, 0, 0xc0u);
-    modify(GPIOB + 8, 0xf000u, 0xa000u);
-    modify(GPIOB + 0xc, 0xf00cu, 0x5000u);
-    modify(GPIOB + 0x20, 0xff000000u, 0x66000000u);
-    modify(GPIOB, 0xf00cu, 0xa00cu); /* PB1 analog, PB6/7 AF. */
+    modify(gpiob_base + 4, 0, 0xc0u);
+    modify(gpiob_base + 8, 0xf000u, 0xa000u);
+    modify(gpiob_base + 0xc, 0xf00cu, 0x5000u);
+    modify(gpiob_base + 0x20, 0xff000000u, 0x66000000u);
+    modify(gpiob_base, 0xf00cu, 0xa00cu); /* PB1 analog, PB6/7 AF. */
     modify(GPIOA + 0xc, 15, 0);
     modify(GPIOA, 15, 15); /* PA0/1 analog. */
     i2c_configure();
 #if SENSING_FAST_I2C
     if (hw_read32(I2C1 + 0x10u) != I2C_TIMING ||
         (hw_read32(I2C1) & 0x1f01u) != I2C_CONFIGURATION ||
-        (hw_read32(RCC + 0x54u) & 0x3000u) != 0u ||
+        (hw_read32(rcc_base + 0x54u) & 0x3000u) != 0u ||
         (hw_read32(SYSCFG) & 0x30000u) != 0x30000u) {
         last_faults |= SENSING_FAULT_I2C_BUS;
         return false;
@@ -225,29 +229,29 @@ bool sensing_init(void)
         return false;
     }
 
-    reset_peripheral(RCC + 0x30, ADC_CLOCK);
-    hw_write32(ADC1 + 4, 0); /* No ADC interrupt. */
-    hw_write32(ADC1 + 0xc, 0); /* 12-bit, right, software single, no DMA. */
-    hw_write32(ADC1 + 0x10, 0x80000000u); /* CKMODE10: PCLK64/4 = ADC16MHz. */
+    reset_peripheral(rcc_base + 0x30, ADC_CLOCK);
+    hw_write32(adc1_base + 4, 0); /* No ADC interrupt. */
+    hw_write32(adc1_base + 0xc, 0); /* 12-bit, right, software single, no DMA. */
+    hw_write32(adc1_base + 0x10, 0x80000000u); /* CKMODE10: PCLK64/4 = ADC16MHz. */
     /* Both sample times79.5cycles:4.969us acquisition meets VREFINT >=4us.
      * Four12-bit conversions:23us nominal, excluding MMIO/trigger overhead. */
-    hw_write32(ADC1 + 0x14, 0x66);
+    hw_write32(adc1_base + 0x14, 0x66);
     modify(ADC_CCR, 0, 1u << 22);
-    hw_write32(ADC1 + 8, ADC_REGULATOR);
+    hw_write32(adc1_base + 8, ADC_REGULATOR);
     delay_us(20); /* DS12991 Table56: regulator startup max20us. */
-    hw_write32(ADC1 + 8, ADC_REGULATOR | ADC_CAL);
-    if (!wait_register(ADC1 + 8, ADC_CAL, false, hw_micros(), ADC_INIT_BUDGET_US)) goto adc_fail;
+    hw_write32(adc1_base + 8, ADC_REGULATOR | ADC_CAL);
+    if (!wait_register(adc1_base + 8, ADC_CAL, false, hw_micros(), ADC_INIT_BUDGET_US)) goto adc_fail;
     delay_us(2); /* At least four ADC clocks between calibration and ADEN. */
-    hw_write32(ADC1, 1); /* Clear ADRDY before enabling. */
-    hw_write32(ADC1 + 8, ADC_REGULATOR | 1);
-    if (!wait_register(ADC1, 1, true, hw_micros(), ADC_INIT_BUDGET_US)) goto adc_fail;
+    hw_write32(adc1_base, 1); /* Clear ADRDY before enabling. */
+    hw_write32(adc1_base + 8, ADC_REGULATOR | 1);
+    if (!wait_register(adc1_base, 1, true, hw_micros(), ADC_INIT_BUDGET_US)) goto adc_fail;
     delay_us(12); /* DS12991 Table25: VREFINT buffer startup after ADC enable. */
     initialized = true;
     adc_usable = true;
     return true;
 adc_fail:
     last_faults |= SENSING_FAULT_ADC_INIT | SENSING_FAULT_ADC_TIMEOUT;
-    reset_peripheral(RCC + 0x30, ADC_CLOCK);
+    reset_peripheral(rcc_base + 0x30, ADC_CLOCK);
     return false;
 }
 

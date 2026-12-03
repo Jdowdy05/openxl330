@@ -28,7 +28,7 @@ MARKER_OFFSET = 0x400
 # Loader bytes whose CRC-32 is no known loader's: SimServo(..., loader=UNKNOWN_LOADER) for the unknown-loader paths (a
 # SimServo's default loader bytes report the proven loader's CRC-32).
 UNKNOWN_LOADER = bytes((i * 7 + 3) & 0xFF for i in range(0x4000))
-_BOOT_CODES = {1_000_000: 0xFF, 2_000_000: 4, 3_000_000: 5}
+_BOOT_CODES = {9600: 0, 57_600: 1, 115_200: 2, 1_000_000: 0xFF, 2_000_000: 4, 3_000_000: 5, 4_000_000: 6}
 
 
 @pytest.fixture(autouse=True)

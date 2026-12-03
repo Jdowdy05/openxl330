@@ -16,7 +16,7 @@ Run `openxl330 ports` and use the actual name it prints. Close Dynamixel Wizard 
 
 ## Baud
 
-The installed firmware boots at 1 Mbaud. For motion and telemetry, 1, 2 and 3 Mbaud are available as runtime rates. Set the host to the bus’s current rate with `--baud` or `Bus(port, baud=...)`. To change the fleet’s rate, use `openxl330 set-baud --to` or `Bus.set_baud()`. The package checks the destination for duplicate IDs and reports which selected IDs confirmed the change. A unit without confirmed communication may still be at either rate. Scan before resuming control.
+The installed firmware boots at 1 Mbaud unless a start-up rate was saved. For motion and telemetry, 1, 2 and 3 Mbaud are available as runtime rates; release 18 also runs at 4 Mbaud and at the slow stock rates 9,600, 57,600 and 115,200 baud. Check that your adapter supports the rate you choose: a rate the adapter refuses is skipped by `scan --all-bauds`. Set the host to the bus’s current rate with `--baud` or `Bus(port, baud=...)`. To change the fleet’s rate, use `openxl330 set-baud --to` or `Bus.set_baud()`. The package checks the destination for duplicate IDs and reports which selected IDs confirmed the change. A unit without confirmed communication may still be at either rate. Scan before resuming control.
 
 First installation uses the actual **stock** baud for discovery. The retained loader uses 57,600 baud. [Firmware installation](install.md)
 

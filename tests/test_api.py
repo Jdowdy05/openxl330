@@ -25,7 +25,8 @@ from openxl330.bus import MAX_ABI
 from openxl330.wire import Wire
 
 RELEASE = images.Release(images.DEFAULT_RELEASE)
-ALL_FEATURES = frozenset({"motion", "fast_sync_read", "last_reset", "release_id", "torque_command", "set_id"})
+ALL_FEATURES = frozenset({"motion", "fast_sync_read", "last_reset", "release_id", "torque_command", "set_id",
+                          "seven_rates", "saved_baud"})
 
 
 @pytest.fixture(autouse=True)
@@ -113,13 +114,32 @@ def writes_to(port, address):
 
 # ---------------------------------------------------------------------------------------------- package surface
 def test_package_exports():
-    assert openxl330.__version__ == "0.2.1"
+    assert openxl330.__version__ == "0.3.0"
     for name in ("Bus", "Servo", "Group", "State", "Status", "ServoInfo", "Calibration", "Error", "InvalidArgument",
                  "Refused", "BusUncertain", "NoReply", "Rejected", "NotSupported", "NotEnabled", "Faulted",
                  "InstallError", "UntestedServo", "UnsupportedServo", "NoServosFound", "CalibrationError",
                  "AdapterError", "PortBusy", "AdapterEchoes", "AdapterWarning"):
         assert hasattr(openxl330, name), name
     assert set(openxl330.__all__) >= {"Bus", "Servo", "Group", "State", "Status", "ServoInfo", "Calibration"}
+
+
+def test_package_exports_the_baud_rate_lists():
+    """The seven stock rates in code order (set_baud) and the order scan(all_bauds=True) tries them in."""
+    assert {"BAUD_RATES", "SCAN_BAUDS"} <= set(openxl330.__all__)
+    assert openxl330.BAUD_RATES == (9600, 57_600, 115_200, 1_000_000, 2_000_000, 3_000_000, 4_000_000)
+    assert openxl330.SCAN_BAUDS == (1_000_000, 2_000_000, 3_000_000, 4_000_000, 57_600, 115_200, 9600)
+    assert sorted(openxl330.SCAN_BAUDS) == sorted(openxl330.BAUD_RATES)
+
+
+def test_servo_configured_follows_configure_and_power_cycle():
+    servos = release_servos(1)
+    bus = bus_on(servos)
+    s = bus.servo(1)
+    assert s.configured() is False
+    s.configure()
+    assert s.configured() is True and s.pd_config().configured
+    servos[0].power_cycle()
+    assert s.configured() is False
 
 
 # ---------------------------------------------------------------------------------------------- scan and identity
@@ -1046,8 +1066,10 @@ def test_fleet_servo_that_misses_the_switch_is_reported(fw231_servos):
     r = bus.set_baud(2_000_000)
     assert (r["confirmed"], r["missing"]) == ([1, 2], [3])
     assert servos[2].baud == 1_000_000
-    with pytest.raises(InvalidArgument):
+    with pytest.raises(NotSupported):                                         # release 18+ only (seven rates)
         bus.set_baud(115_200)
+    with pytest.raises(InvalidArgument):
+        bus.set_baud(4_500_000)
 
 
 def test_fleet_targets_gains_identify_off(fw231_servos):
