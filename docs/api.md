@@ -5,12 +5,12 @@
 | Call | Result |
 | --- | --- |
 | `Bus(port, baud=1000000, calibration=None, log=False)` | Opens a named half-duplex adapter or uses a serial-like object. |
-| `Bus.simulated(n=3, calibration=None)` | In-memory bus with IDs 1 through `n`. |
+| `Bus.simulated(n=3, calibration=None, latency=None)` | In-memory bus with IDs 1 through `n`. `latency="u2d2"` (about 16 ms per exchange, the macOS FTDI latency timer), `"buslinker"` (about 1.5 ms) or a number of seconds makes every exchange that gets a reply take that long in wall time, plus the wire time at the current baud. The default answers at once. `variant="logging"` runs the bundled logging image, with the DAQ ring. IDs listed in `stock=[...]` run ROBOTIS stock firmware instead (XL330-M288 V53 at 57,600 baud), for trying `install.from_stock` and `experimental.flash_all`. `bus.port.servo(id).inject(voltage=..., temperature=..., current=...)` simulates a supply voltage, a temperature or a motor current, and the firmware's protections then trip as on hardware (the current through the I²t filter: 1.5 A against the 1.0 A limit trips after about 1.2 s). |
 | `Bus.ports()` | Available serial device names. |
-| `bus.scan(all_bauds=False)` | A list of `ServoInfo` records. `all_bauds=True` also probes the other common rates and restores the host rate. |
-| `bus.servo_info(id)` | Identity, baud and supported features (`set_id` on release 17+), including identity for unsupported firmware without decoding its telemetry. `beta` is `True` for a beta model; see [servo models](models.md). |
+| `bus.scan(all_bauds=False)` | A list of `ServoInfo` records. `all_bauds=True` also probes the other rates openxl330 runs at (2, 3 and 4 Mbaud, 57,600, 115,200 and 9,600 baud) and restores the host rate. A rate the adapter refuses is skipped with an `AdapterWarning`. |
+| `bus.servo_info(id)` | Identity, baud and supported features (`set_id` on release 17+; `seven_rates` on release 18+; `saved_baud` on the release 18+ performance images), including identity for unsupported firmware without decoding its telemetry. `beta` is `True` for a beta model; see [servo models](models.md). |
 | `bus.servo(id)` / `bus.group(ids, off_on_exit=False)` | A supported servo or an ordered group of supported servos. |
-| `bus.set_baud(bps, ids=None)` | A fleet rate change report with `baud`, `previous`, `confirmed` and `missing`. All supported source servos hear the broadcast. `ids` selects the confirmations to report. |
+| `bus.set_baud(bps, ids=None, *, save=False)` | A fleet rate change report with `baud`, `previous`, `confirmed`, `missing`, `saved` and `unsaved`. All supported source servos hear the broadcast. `ids` selects the confirmations to report (and, with `save=True`, the servos that save the rate). See [baud rates and the start-up rate](#baud-rates-and-the-start-up-rate). |
 
 A `Bus` context manager closes the connection on exit. Torque state remains as it was. Use `Group` with `off_on_exit=True` when you want it to attempt torque OFF. If the block also raised, any failure to turn torque off is available as `exc.off_on_exit_error`. Support the load and verify the result after a communication failure.
 
@@ -30,6 +30,9 @@ A clean missing reply raises `NoReply`. For group reads, `.partial` and `.missin
 | `servo.enable()` | Arm the configured servo with a hold target sampled during the operation. Keep the shaft still until arming finishes. |
 | `servo.move(position, duration=0, profile="quintic", units="rad", verify=True)` | Position target in radians by default. Use `units="deg"` for degrees. Time is in seconds. A zero duration is a step. Profiles are `"quintic"` and `"linear"`. |
 | `servo.set_gains(kp, kd)` | Update live proportional and derivative gains on a configured servo. |
+| `servo.pd_config()` | The PD configuration as the servo holds it, as a `PDConfig`: `configured` (since power-up), the live `kp` and `kd`, `torque_constant` (N·m/V), `torque_limit` (N·m), `compensation` (whether the gear-train compensation is active), and the config `token` and `epoch`. |
+| `servo.configured()` | `True` once `configure()` has run since this power-up (one read; `pd_config().configured` reads one register more). The firmware forgets its PD configuration at every power-up and reboot. |
+| `servo.compensation()` / `servo.set_compensation(c)` / `servo.default_compensation()` | Read or write the gear-train compensation as a `Compensation` in SI units; see [gear-train compensation](#gear-train-compensation). |
 | `servo.set_duty(duty)` / `servo.release_duty()` | Set open-loop duty from −1 to 1 while enabled. Release duty before requesting position tracking. |
 | `servo.set_torque(nm, compensate=True, verify=True)` / `servo.release_torque()` | Command output torque in N·m directly, instead of a position, while enabled (release 16+). `release_torque()` returns to position control, holding where the joint is. See [torque command](#torque-command). |
 | `servo.control_mode()` | What drives the motor now (`"position"`, `"duty"`, `"torque"` or `"raw_torque"`), the requested torque in N·m after the configured limit, the applied duty, and the controller's `saturated` (more than full duty asked for) and `limited` (the configured limit clipped the request) flags. |
@@ -39,8 +42,10 @@ A clean missing reply raises `NoReply`. For group reads, `.partial` and `.missin
 | `servo.diagnostics()` | Bus counters, release, reply timing and last reset when available. Use `reply_timing()` or `last_reset()` for one item. |
 | `servo.led = True` / `servo.clear_faults()` / `servo.reboot()` | Set the LED, clear faults while torque is OFF, or restart the application with torque OFF. |
 | `servo.set_id(new_id, *, records=None)` | Change the servo's ID over the bus (release 17+), and return a `Servo` for the new ID. See [changing an ID](#changing-an-id). |
+| `servo.save_baud()` / `servo.clear_saved_baud()` / `servo.baud_settings()` | Keep the rate the servo runs at now as its start-up rate, drop it, or read it (release 18 performance images). See [baud rates and the start-up rate](#baud-rates-and-the-start-up-rate). |
+| `servo.settings_log()` | The settings-log page (release 17+): logged ID, records used and free, and from release 18 whether the page is write-protected (`log_writable`, `wrp_areas`). |
 
-`servo.reboot()` verifies that the application returns. On a faster bus it checks that the servo’s ID is free at 1 Mbaud before rebooting, since that is where the servo initially comes up.
+`servo.reboot()` verifies that the application returns and brings it back to the bus rate. Release 18 comes back at its start-up rate (saved, else its device block's, else 1 Mbaud) once its 200 ms window at 1 Mbaud closes, and is met there; older releases are met at 1 Mbaud. It checks first that the servo's ID is free at the rate where it comes back.
 
 Proportional gain is in N·m/rad and derivative gain in N·m·s/rad. Supported gain inputs are `0 <= kp <= 50` and `0 <= kd <= 2`. Supplying a value in range does not establish stability on a particular load.
 
@@ -51,6 +56,37 @@ The bundled image loads gear-train compensation at every boot, and `configure()`
 - **rotor inertia:** feedforward from the planned acceleration, plus feedback that switches off below 0.3 rad/s.
 
 The image loads these settings at power-up, and register 324 reads them back ([register map](registers.md)).
+
+### Gear-train compensation
+
+`servo.compensation()` returns a `Compensation` with the register 324 settings in SI units:
+
+| Field | Unit | Range | What it adds |
+| --- | --- | --- | --- |
+| `friction` | N·m | 0–0.1 | Coulomb friction, signed by the velocity |
+| `friction_load` | — | 0–1 | extra friction per N·m of load torque |
+| `friction_speed` | rad/s | 0.01–5 when either friction term is used | the velocity over which friction fades in |
+| `damping` | N·m·s/rad | 0–0.05 | viscous loss and back-EMF |
+| `inertia_ff` | kg·m² | 0–0.01 | × the planned acceleration of a move |
+| `inertia_fb` | kg·m² | 0–0.005 | rotor-inertia cancellation × the estimated acceleration |
+| `boost`, `boost_s` | N·m, s | 0–0.3, 0–0.02 | a torque kick after a direction change |
+| `accel_filter_shift`, `fast_accel` | —, bool | 0–7 | how that acceleration is filtered, and whether it comes from the fast tracker |
+
+`torque` is the compensation torque added at the last control tick (N·m). It is read only: `set_compensation()` and `==` ignore it. `active` is true when any term adds torque; the filter settings alone add nothing.
+
+```python
+from dataclasses import replace
+from openxl330 import Compensation
+
+c = servo.compensation()
+servo.set_compensation(replace(c, inertia_fb=0.0))      # one term off, applied from the next control tick
+servo.set_compensation(Compensation.off())              # all off
+servo.set_compensation(servo.default_compensation())    # the power-up table for this servo's model again
+```
+
+`set_compensation()` checks every field against the firmware's bounds before anything is sent (`InvalidArgument`). It works while torque is on and lasts until the next boot. `configure()` picks its default gains by whether compensation is active, so configure again (while OFF) after switching it. The default 3.5 / 0.10 gains are tuned with compensation on. On the bench, those gains buzzed at hold (about 30 Hz) on a servo with its compensation zeroed. With compensation off, use the plain defaults (`configure()` picks them) or your own.
+
+The comp images also load a duty-dependent back-EMF reduction and a near-stop gate for the inertia feedback. The released images can't read or change those two.
 
 `State` reports calibrated position (rad), velocity (rad/s), estimated `torque_motor` and `torque_out` (N·m), current (A) and duty (fraction). `State.raw` retains fields in firmware units and uses the hardware coordinate direction. [Torque estimation guidance](torque.md)
 
@@ -64,18 +100,19 @@ The firmware turns torque OFF and latches a fault for three protections. The onl
 | Temperature at or above the limit | 65 °C | `temperature` |
 | Current overload: RMS current above the limit (I²t, first-order filter with a time constant of about 2 s, so short bursts do not trip) | 1.0 A | `current` |
 
-The defaults apply after every boot. Register 848 reads back the current limit (mA, 0 = off), the temperature limit (°C), the upper voltage limit (0.1 V units) and the live filtered RMS current (mA) as four little-endian 32-bit words.
+The defaults apply after every boot. `servo.protections()` returns them as a `Protections`: `current_a` (`None` when the current protection is off), `temperature_c`, `voltage_max_v`, and the live filtered RMS current `current_rms_a`.
 
 ```python
-import struct
 from openxl330 import Bus
 
 with Bus.simulated(1) as bus:
-    current_ma, temperature_c, vmax_dv, rms_ma = struct.unpack("<4I", bus.read(1, 848, 16))
-    print(f"{current_ma / 1000} A RMS, {temperature_c} °C, {vmax_dv / 10} V, now {rms_ma / 1000} A RMS")
+    p = bus.servo(1).protections()
+    print(f"{p.current_a} A RMS, {p.temperature_c} °C, {p.voltage_max_v} V, now {p.current_rms_a} A RMS")
 ```
 
-A 12-byte write to 848 (the first three words) changes the limits until the next boot. It is accepted only while torque is OFF. The lower voltage limit of 3.5 V is fixed. A tripped protection shows in `status()` faults; see [troubleshooting](troubleshooting.md#fault-names).
+`servo.set_protections(current_a=..., temperature_c=..., voltage_max_v=...)` changes the limits you name until the next boot, and leaves the others as they are. `current_a=None` turns the current protection off. Temperatures are whole degrees from 20 to 100 °C. The upper voltage is 5.0–8.0 V in 0.1 V steps (7.0 V at most before release 17). It is accepted only while torque is OFF. The lower voltage limit of 3.5 V is fixed.
+
+Raw access is register 848: four little-endian 32-bit words, the current limit (mA, 0 = off), the temperature limit (°C), the upper voltage limit (0.1 V units) and the live RMS current (mA). A 12-byte write of the first three changes the limits. A tripped protection shows in `status()` faults; see [troubleshooting](troubleshooting.md#fault-names).
 
 ### Upper-voltage protection switch (release 17)
 
@@ -97,6 +134,7 @@ After a current trip, wait about 2 s, or reduce the load, before arming again. C
 ## Groups
 
 - `group.read(fast=True)` returns a dictionary keyed by ID using one Fast Sync Read. Use `fast=False` for standard Sync Read. `group.status()` is one Sync Read of the status blocks. `group.diagnostics()` gathers the diagnostic records by ID.
+- `group.protections()`, `group.compensation()` and `group.pd_config()` return the typed records by ID, each from one Sync Read (two for `pd_config()`). `group.set_protections({id: {"temperature_c": 60}, ...})` checks every value and that every named member is OFF before writing any of them. `group.set_compensation({id: Compensation, ...})` checks every value first. Both write each member with an acknowledged write.
 - `group.configure(kp=None, kd=None)` requires every member to be OFF. `group.enable()` checks readiness and configuration before arming members in order. A runtime error can leave only part of the group enabled. Inspect `enabled_ids`, `already_enabled_ids` and `unconfirmed_ids` on errors from the arming loop.
 - `group.move({id: position, ...}, duration=..., profile=..., units=...)` sends all named targets in one Sync Write. By default it checks enabled state and reads back stored position and duration. Position readback alone does not confirm tracking. The readback has no profile identifier or sequence for distinguishing identical writes.
 - `group.set_torque({id: nm, ...} or nm, compensate=True, verify=True)` commands torque on the named members, or on every member for a single number, in one Sync Write. With `verify=True`, every named member must be enabled, and each member's mode is read back. `verify=False` sends the Sync Write alone, for torque loops. `group.release_torque()` returns them all to position control, and `group.control_modes()` reads every member's mode in one Sync Read.
@@ -136,6 +174,39 @@ servo.set_torque(-0.02)     # reverse
 servo.release_torque()      # back to position control, holding here
 ```
 
+## Data acquisition (logging images)
+
+The logging images (`--variant logging`, see [performance and logging images](install.md#performance-and-logging-images)) keep a 32-record ring of control-loop samples. It records whether torque is on or off. `servo.info.features` contains `"daq"` on them, and the calls below raise `NotSupported`, with the update command, on a performance image.
+
+- `servo.daq(decimation=None)` returns `decimation`, `rate_hz`, `ring_records` (32) and `records_per_read` (12). With a `decimation` of 1 to 4, it first sets a record every 1–4 control ticks (2000, 1000, 667 or 500 Hz; 4 after every boot) and empties the ring. That write needs torque OFF.
+- `servo.daq_drain(max_records=12, *, counters=True)` drains up to `max_records`, oldest first, in reads of up to 12 records, and returns a `DAQBatch`:
+  - `columns`: one list per field, with SI units, signed in the joint's calibrated direction:
+
+    | Column | Unit | Meaning |
+    | --- | --- | --- |
+    | `t` | s | the tick's microsecond clock; wraps every 4294.97 s |
+    | `position` | rad | calibrated position |
+    | `reference`, `reference_velocity` | rad, rad/s | what the PD tracks (the position while OFF or in duty or torque mode) |
+    | `velocity`, `acceleration` | rad/s, rad/s² | the firmware's estimates |
+    | `torque` | N·m | the requested output torque, after the configured limit |
+    | `duty_command`, `duty` | −1..1 | the planned and the applied duty |
+    | `flags` | bits | 2 saturated, 8 limited, 0x4000 encoder coast, 0x8000 a fault was latched ([`registers.decode_daq_record`](registers.md)) |
+
+  - `drops`: records the full ring could not take since the last arming or boot. Arming zeroes it; a decimation write does not.
+  - `queued`: records still waiting after this drain.
+
+  `counters=False` skips the read that fetches `drops` and `queued`, so a default drain is one bus transaction.
+
+A full ring drops new records and counts them; it never faults the servo. Drain at least every 64 ms at 500 Hz, or every 16 ms at 2 kHz. Over a U2D2 on macOS (about 16 ms per exchange), 2 kHz drops records.
+
+```python
+with Bus.simulated(1, variant="logging") as bus:   # the simulated ring overflows like the firmware's
+    servo = bus.servo(1)
+    servo.daq(2)                                   # 1 kHz, while OFF
+    batch = servo.daq_drain(32)
+    print(len(batch), batch.drops, batch.queued)
+```
+
 ## Command lease
 
 The command lease is off after boot. Enable it with `servo.lease(timeout, action="off")` or `group.lease(timeout, action="off")`. Timeout is in seconds, up to 60. Send `heartbeat()` well within the timeout. Reads and plain broadcast writes do not renew the lease. Use `lease_status()` to inspect state and expirations.
@@ -163,7 +234,7 @@ A physical `Bus` reads `~/.openxl330/calibration.json` by default, or uses the d
 
 ## Changing an ID
 
-Servos running an openxl330 release 17 performance image can change their ID over the bus (the logging images have no room for the ID log). The servo keeps the new ID in its own ID log, so it survives power cycles. The loader and the servo's calibration are never written.
+Servos running an openxl330 release 17+ performance image can change their ID over the bus (the logging images have no settings log). The servo keeps the new ID in its settings log, so it survives power cycles. The loader and the servo's calibration are never written.
 
 ```python
 new = bus.servo(2).set_id(6)    # the servo must be OFF, and ID 6 free on the bus
@@ -173,16 +244,34 @@ new = bus.servo(2).set_id(6)    # the servo must be OFF, and ID 6 free on the bu
   - the servo runs release 17+ (`NotSupported`, with the `update` command);
   - it is OFF (`Refused`);
   - the new ID is 0..252 and differs (`InvalidArgument`);
-  - no servo answers at the new ID (`Refused`, naming it);
+  - no servo answers at the new ID, at the bus rate or any of the seven rates (`Refused`, naming it and the rate);
+  - the settings-log page is not write-protected (`Refused`, release 18 reports it);
   - the host calibration has no entry for the new ID (`Refused`: reset it first).
 - **Recorded run.** The change is recorded like an install: a receipt and a history line under the records folder. `openxl330.install.set_id(wire, servo_id=..., new_id=...)` is the same run without the host calibration step.
 - **Calibration and handles.** The host calibration entry moves to the new ID. Every `Servo` or `Group` handle made before the change, for either ID, refuses further use: get new handles.
 - **Lost reply.** If the reply is lost, the error names both IDs and the scan command. The servo answers at one of them. `install.finished_set_id(wire, servo_id=OLD, new_id=NEW)` returns the failed run's receipt when the servo now at NEW is provably the same servo (old ID silent, NEW logged, same calibration fingerprint); then `bus.calibration.move(OLD, NEW)` finishes the host side. The CLI's re-run does both.
 - **Updates.** A reinstall may erase the ID log. `install.update()` puts the ID back when the new release has an ID log. A release without one is refused unless `allow_id_change=True`, because the servo would move to its stock ID.
+- **Keep the power on.** Each change appends a record to the settings-log page. About once every 250 writes the page is full, and the firmware re-formats it: erase, header, the other saved setting written back, then the new record (about 35 ms). A power cut in that window loses both the logged ID and any saved start-up rate: the servo then answers at its stock ID, at 1 Mbaud. Do not cut power during `set_id`, `save_baud` or `set_baud(save=True)`.
+
+## Baud rates and the start-up rate
+
+Release 18 runs at seven rates: 9,600, 57,600, 115,200 baud and 1, 2, 3 and 4 Mbaud (the stock XL330 rates up to 4 Mbaud). `openxl330.BAUD_RATES` lists them in code order, and `openxl330.SCAN_BAUDS` in the order `scan(all_bauds=True)` tries them. Older releases switch between 1, 2 and 3 Mbaud only, and `set_baud` refuses another rate with `NotSupported` (naming the `update` command) while one of them is on the bus.
+
+```python
+report = bus.set_baud(115_200, save=True)   # switch every openxl330 servo, then keep 115200 as their start-up rate
+bus.servo(3).clear_saved_baud()            # servo 3 starts at 1 Mbaud again after its next power cycle
+```
+
+- **The switch.** `set_baud` pings the bus first, identifies every servo that answers, and checks that each one's ID is free at the new rate. Then it broadcasts the change, follows at the host, and confirms each servo by a ping at the new rate. A servo that misses the confirmation goes back to the old rate after 2 s.
+- **Saving.** With `save=True`, every servo in `ids` must be OFF and run a release 18 performance image with a writable settings log; this is checked before anything is written (`NotSupported` / `Refused`). After the switch each confirmed servo saves the rate (register 1148) and reads it back. `saved` lists those that did; `unsaved` maps any that did not to the reason, and their switch stands. `servo.save_baud()` saves the rate the servo runs at now; `servo.clear_saved_baud()` drops it.
+- **Power-up.** A servo starts at its saved rate, else the rate its device block names, else 1 Mbaud. When that is not 1 Mbaud, it first listens at 1 Mbaud for 200 ms. A ping to it (or to the broadcast ID) inside those 200 ms, or an accepted baud write, keeps it under the host's control: after a ping it stays at 1 Mbaud for that power cycle, and its saved rate is kept. `servo.baud_settings()` returns `saved`, `startup` (the rate this power cycle started at), its `source` and the window's `boot_state` (`'none'`, `'waiting'`, `'switched'` or `'rescued'`). A device block that names 1 Mbaud reads `source` `'default'`, like no device block.
+- **Finding a servo.** `bus.scan(all_bauds=True)` and `openxl330 scan --all-bauds` look at all seven rates. At 9,600 baud a status reply outlasts its broadcast ping slot, so close IDs collide; the scan then pings each ID in turn, which takes about 15 s.
+- **Mixed buses.** A stock servo can share the bus with openxl330 servos when every ID is unique. The firmware never sees servos at other rates, so `set_baud` and `set_id` check the IDs at the other rates themselves and refuse a collision. `set_baud` refuses while a stock servo answers at the current rate, because it would not follow the switch; a stock servo already at the new rate may stay when its ID is free. Not yet tested on hardware.
+- **Updates and reboots.** `install.update()` keeps a saved rate: it clears it before the install (the settings log survives an install, and the new image must come up at 1 Mbaud) and saves it again after the verification. A logging image has no settings log, so updating to one drops the rate and the receipt's warnings say so. `servo.reboot()` meets a release 18 servo at its start-up rate and moves it back to the bus rate.
 
 ## Installer, raw protocol and diagnostics
 
-Use `install.from_stock(bus.wire, stock_id=..., stock_baud=...)`, `install.update(bus.wire, servo_id=...)`, `install.recover(bus.wire, servo_id=...)` and `install.set_id(bus.wire, servo_id=..., new_id=...)` as the Python counterparts to the CLI. `from_stock` and `update` take `allow_beta=True` for a beta model (the XL330-M077); see [servo models](models.md). A Python caller opening a connection to a retained loader should use 57,600 baud and `check_adapter=False` to avoid the application probe. While a servo may be in the loader, the `Wire` refuses every request other than the loader session's, and `Wire.flash_read` never reads the loader region 0x08000000..0x08003FFF. Follow the instructions in the install error or receipt for choosing the recovery options. [Firmware installation](install.md)
+Use `install.from_stock(bus.wire, stock_id=..., stock_baud=...)`, `install.update(bus.wire, servo_id=...)`, `install.recover(bus.wire, servo_id=...)` and `install.set_id(bus.wire, servo_id=..., new_id=...)` as the Python counterparts to the CLI. `from_stock` and `update` take `allow_beta=True` for a beta model (the XL330-M077); see [servo models](models.md). For a progress display, each of the four takes `on_phase(servo_id, phase)`, called as the run enters each phase (`'census'`, `'enter_loader'`, `'upload'`, `'launch'`, `'verify'` and so on) and with `'done'` once it succeeded. `on_progress(done_bytes, total_bytes)` reports the upload itself. An exception raised by `on_phase` is kept in the receipt's warnings and never stops an install, because stopping between the loader entry and the launch would leave the servo in the loader. A Python caller opening a connection to a retained loader should use 57,600 baud and `check_adapter=False` to avoid the application probe. While a servo may be in the loader, the `Wire` refuses every request other than the loader session's, and `Wire.flash_read` never reads the loader region 0x08000000..0x08003FFF. Follow the instructions in the install error or receipt for choosing the recovery options. [Firmware installation](install.md)
 
 `Bus` also exposes `ping`, `read`, `write`, `sync_read`, `fast_sync_read`, `sync_write`, `bulk_read` and `reboot`. Use the openxl330 [register map](registers.md) for raw access. A Protocol 2.0 client such as the optional DYNAMIXEL SDK can use the same packet framing with the openxl330 register map. For that client, run `python -m pip install dynamixel-sdk` separately. Use one client on a port at a time. [DYNAMIXEL SDK Python source](https://github.com/ROBOTIS-GIT/DynamixelSDK/tree/master/python)
 

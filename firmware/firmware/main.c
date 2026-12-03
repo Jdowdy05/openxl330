@@ -12,8 +12,7 @@
 #ifndef APP_MOTION
 #define APP_MOTION 1   /* read 1088 motion block; build.sh MOTION=0 leaves it out (LAB builds need that to fit) */
 #endif
-#define MAIN_STALL_US 250000u
-#define FRAME_GAP_US 3000u
+#define MAIN_STALL_US 250000u   /* fast18: plus the wire time of a reply being sent (main_stall_allow_us) */
 /* FW231 fast12 release ID, read 1120 (16 B; owner's library, design approved 2026-11-20):
  *   word 0 = release number (fast12 -> 12; bump with every pinned release) | variant << 16 (0 plain PD, 1 PD-comp,
  *            2 demo, 3 lab) | ABI << 24 (also read 1000 word 0 bits 24-31)
@@ -24,7 +23,10 @@
  * commands, writes 264 and 268, and the torque-mode bits 2-3 of read 640 word 13.
  * fast17-size (v1.1 Stage 1): release 17, ABI still 4. It only removes registers no FW231 tool uses (reads 1536, 840, 600,
  * 336, 340, 860; writes 840, 336, 340), so openxl330 0.1.0 (MAX_ABI 4) can drive it unchanged; the fast17 feature release
- * (set-ID over the bus) moves to ABI 5. */
+ * (set-ID over the bus) moves to ABI 5.
+ * fast18 (v1.1 Stage 6, owner 2026-12-01 "Yes lets go with step A"): release 18, ABI 6. 844 takes all seven stock rates
+ * (9600..4M); write/read 1148 saves / reports the start-up baud (settings log, performance images only); the 1 Mbaud
+ * rescue window is 200 ms and only a PING to this ID or broadcast holds it; the device block's start-up code is 0..6. */
 /* fast17-size: read 860 (AS5600 STATUS and transfer counters) is not used by the openxl330 host library (bench
  * tools read it: logging builds); the performance images leave it out (build.sh DIAG860=0); fast17: and its tick
  * counters and the first-trip words. Native default 1. */
@@ -37,8 +39,8 @@
 #include "idlog.h"
 /* read 1120 word 0 bits 16-23, the variant: 0 pd, 1 comp (M288 performance), 2 demo, 3 lab, 4 comp-m077 (M077 BETA
  * performance), 5 comp-log (M288 logging: DAQ=1 DIAG860=1), 6 comp-m077-log (M077 BETA logging). */
-#define FW231_RELEASE 17u
-#define FW231_ABI 5u   /* fast17: write/read 1144 (set ID over the bus); 856 may be read as 32 B (reacquire counters) */
+#define FW231_RELEASE 18u
+#define FW231_ABI 6u   /* fast17: write/read 1144 (set ID over the bus); 856 may be read as 32 B (reacquire counters). fast18: 1148, 844 rates */
 #ifndef FW_SOURCE_ID
 #define FW_SOURCE_ID 0u
 #endif
@@ -59,7 +61,7 @@ static app_state app;
 /* Protocol parsing is single-foreground/nonreentrant; ISR never touches this plan. */
 _Static_assert(sizeof(app_write_plan)<=DXL_MAX_READ,"foreground plan fits shared scratch");
 static bool loader_requested;
-static volatile uint32_t main_progress_us;
+static volatile uint32_t main_progress_us,main_stall_allow_us;   /* fast18: allowance = wire time of the reply on the wire (9600: up to ~0.7 s) */
 static uint32_t boot_us,next_tick_us,recorded_faults;   /* FW231: the unread per-phase tick maxima are gone (flash) */
 /* FW231: one reply buffer (the old scheduled_reply copy is gone, -640 B BSS). Invariant: while a
  * reply is pending in work_reply, dxl_process can only write it after the pending reply was
@@ -91,9 +93,9 @@ static void deadline_account(void){
 }
 _Static_assert(sizeof(cmd_trace_t)==64,"trace layout");
 static uint32_t frame_start_us,frame_done_us,status_reads,status_fails,sensing_transfer_fails,encoder_high_bits;static bool adc_reseed;
-/* FW231 bus (bus.h): chained group replies, bus-wide baud with confirm-or-revert (boot is
- * always 1 Mbaud; 844 <- 1M/2M/3M, also broadcast and while armed), effective ID from the
- * device block at 0x080040C0 or the stock NV journal. All foreground-owned. */
+/* FW231 bus (bus.h): chained group replies, bus-wide baud with confirm-or-revert (fast18: 844 <- any stock rate 9600..4M,
+ * also broadcast and while armed; start-up rate: settings log > device block > 1M, after a 200 ms 1 Mbaud rescue window),
+ * effective ID from the device block at 0x080040C0 or the stock NV journal. All foreground-owned. */
 static bus_lease lease;static bool cmd_broadcast;
 /* FW231 foreground diagnostics (read 1064 48 B): longest gap between main-loop iterations (ISR time
  * included) and what the iteration before it did; parser drops. Reset with write 1064 <- 0. */
@@ -106,9 +108,12 @@ static uint32_t loader_crc;   /* fast13: the loader's CRC-32 (read 1136), comput
  * since boot. fsr_seen: CRC-valid 0x8A requests parsed (any ID list); fsr_rows: of those, ones we armed a row for;
  * hdr_missed: packet starts (FF FF FD 00) that arrived outside a skip while the parser was not ready for them (a skip
  * ended inside one, or a frame overran it); parse_dropped: frames the parser rejected (an invalid length, or a 0x8A with
- * a bad CRC); frames dropped unfinished (frame gap, RX loss) are read 1064 word 11. */
+ * a bad CRC); frames dropped unfinished (frame gap, RX loss) are read 1064 word 11.
+ * fast18 (flash): these, the parser-reset counters, fast_bad/fast_armed/fast_superseded and the watcher's started/longest-run
+ * words are read only by the logging builds (read 1080, the long forms of read 1064), so only APP_DIAG860 builds count them. */
 static uint32_t fsr_seen,fsr_rows,hdr_missed,parse_dropped;
 static bus_reply reply;static bus_baud baud;static uint8_t bus_id,devcfg_state;static bool reboot_requested;static uint32_t boot_bps=1000000u;
+static uint32_t get32(const uint8_t *p){return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
 /* fast17 (v1.1 Stage 2): the ID set over the bus (write 1144), kept in the ID log page (firmware/idlog.h). Precedence:
  * the log's newest record (unless "no override") > the device block override > the stock NV journal ID. id_source:
  * 0 NV, 1 device block, 2 log. A write switches bus_id only once no reply is pending, so its reply leaves from the old
@@ -118,17 +123,31 @@ static void devcfg_copy(uint8_t out[BUS_DEVCFG_BYTES]);
 static idlog id_log;static uint8_t id_source,id_switch_to;static bool id_switch_pending,frame_unicast;
 /* the effective ID and its source, from the device block / NV journal and the log */
 static uint8_t id_resolve(uint8_t *source){uint8_t block[BUS_DEVCFG_BYTES];devcfg_copy(block);uint8_t id=bus_devcfg_resolve(block,app.nv_config.id,&devcfg_state);
- *source=devcfg_state==BUS_DEVCFG_OVERRIDE?1u:0u;if(id_log.id!=IDLOG_NONE){id=id_log.id;*source=2u;}return id;}
+ *source=devcfg_state==BUS_DEVCFG_OVERRIDE?1u:0u;if(id_log.value[IDLOG_TYPE_ID]!=IDLOG_NONE){id=id_log.value[IDLOG_TYPE_ID];*source=2u;}return id;}
+static uint8_t baud_source;   /* fast18: read 1148 byte 2 */
+static uint8_t log_wrp;       /* fast18: read 1144 byte 7, the log page's WRP areas (idlog_wrp), decoded once at boot */
+/* one settings-log record, OFF only (disabled, bridge off, joint off) */
+static uint8_t log_commit(uint8_t type,uint8_t v){
+ uint32_t irq=platform_irq_save();bool off=!app.enabled&&bridge_applied()==0&&joint_off(&app.control);platform_irq_restore(irq);
+ return off?idlog_write(&id_log,type,v):7u;}
 static uint8_t id_write(const uint8_t *in,uint16_t n){
  if(n!=8u)return 5;
- if(in[0]!=0x53u||in[1]!=0x49u||in[2]!=0x44u||in[3]!=0x31u||in[5]||in[6]||in[7]||(in[4]>252u&&in[4]!=IDLOG_NONE))return 4;
+ if(get32(in)!=0x31444953u||in[5]||in[6]||in[7]||(in[4]>252u&&in[4]!=IDLOG_NONE))return 4;
  if(!frame_unicast)return 7;                                                     /* never from a broadcast / group frame */
- uint32_t irq=platform_irq_save();bool off=!app.enabled&&bridge_applied()==0&&joint_off(&app.control);platform_irq_restore(irq);
- if(!off)return 7;
- uint8_t r=idlog_write(&id_log,in[4]);if(r)return r;
+ uint8_t r=log_commit(IDLOG_TYPE_ID,in[4]);if(r)return r;
  uint8_t source;id_switch_to=id_resolve(&source);id_source=source;id_switch_pending=true;return 0;}
+/* fast18 (v1.1 Stage 6): write 1148, 8 B {'S','E','T','1', kind, value, 0, 0}, the general commit-settings register; kind 2
+ * = start-up baud: value = the CURRENT, confirmed rate's stock code (0..6) saves it, 0xFF clears it. OFF only; unicast or
+ * broadcast; in flash before the reply. 5 size; 4 magic/kind/padding/value; 7 not OFF, a switch pending or unconfirmed
+ * (incl. the start-up rescue window), flash failure. Read 1148, 4 B {saved code | 0xFF, start-up code this power cycle,
+ * baud_source 0 default 1M / 1 device block / 2 log, boot state 0 none / 1 waiting / 2 switched / 3 rescued}. */
+static uint8_t set_write(const uint8_t *in,uint16_t n){
+ if(n!=8u)return 5;
+ if(get32(in)!=0x31544553u||in[4]!=2u||in[6]||in[7]||(in[5]!=IDLOG_NONE&&in[5]!=bus_baud_code(baud.current)))return 4;
+ if(baud.state!=BUS_BAUD_STABLE||baud.boot_state==BUS_BOOT_WAITING)return 7;
+ return log_commit(IDLOG_TYPE_BAUD,in[5]);}
 static void id_read(uint8_t out[8]){uint16_t used=id_log.formatted&&id_log.next?(uint16_t)(id_log.next-1u):0u,free_=id_log.formatted?(uint16_t)(IDLOG_SLOTS-id_log.next):(uint16_t)IDLOG_RECORDS;
- out[0]=id_log.id;out[1]=id_source;out[2]=(uint8_t)used;out[3]=(uint8_t)(used>>8);out[4]=(uint8_t)free_;out[5]=(uint8_t)(free_>>8);out[6]=(uint8_t)((id_log.formatted?1u:0u)|(id_log.ecc_seen?2u:0u));out[7]=0;}
+ out[0]=id_log.value[IDLOG_TYPE_ID];out[1]=id_source;out[2]=(uint8_t)used;out[3]=(uint8_t)(used>>8);out[4]=(uint8_t)free_;out[5]=(uint8_t)(free_>>8);out[6]=(uint8_t)((id_log.formatted?1u:0u)|(id_log.ecc_seen?2u:0u));out[7]=log_wrp;}
 #endif
 /* FW231 fast start (owner 2026-11-20 "Yes, with fast start"): a chained or Fast Sync Read reply may be started as
  * soon as the receiver timeout says the line has been idle for the chain gap and the watcher (bus_watch, on its own
@@ -145,7 +164,7 @@ static void id_read(uint8_t out[8]){uint16_t used=id_log.formatted&&id_log.next?
 #endif
 enum{WATCH_MAX=160u};
 static bus_watch watch;static volatile bool watch_on,watch_sent,rto_due;static bool fast_start=APP_FAST_START;static uint16_t watch_len;
-static uint32_t watch_cursor,watch_tx_us,watch_irq_max_us,watch_started,fast_armed,fast_superseded;
+static __attribute__((unused)) uint32_t watch_cursor,watch_tx_us,watch_irq_max_us,watch_started,fast_armed,fast_superseded;   /* fast18: some are read only by the logging builds (1080); FAST=0 builds use none */
 #if APP_FAST_START
 void platform_uart_rto(void){if(watch_on){rto_due=true;hw_write32((uintptr_t)0xe000ed04u,1u<<28);}}   /* USART IRQ: pend PendSV */
 static void watch_run(void){   /* PendSV: TIM16, USART and DMA preempt it; the main loop cannot run meanwhile */
@@ -158,9 +177,9 @@ static void watch_run(void){   /* PendSV: TIM16, USART and DMA preempt it; the m
    * buffer is written and the main loop cannot run in PendSV; if we do not send, it seals the same bytes itself */
   if(st==BUS_WATCH_READY&&watch.kind==BUS_REPLY_FAST)bus_fast_seal(&watch.fast,work_reply,watch_len);
   irq=platform_irq_save();
-  if(st==BUS_WATCH_READY&&watch_on&&platform_uart_rx_written()==watch_cursor&&platform_uart_tx_irq(work_reply,watch_len)){watch_tx_us=hw_micros();watch_started++;watch_sent=true;}
+  if(st==BUS_WATCH_READY&&watch_on&&platform_uart_rx_written()==watch_cursor&&platform_uart_tx_irq(work_reply,watch_len)){watch_tx_us=hw_micros();if(APP_DIAG860)watch_started++;watch_sent=true;}
   watch_on=false;platform_irq_restore(irq);}
- uint32_t d=hw_micros()-t0;if(d>watch_irq_max_us)watch_irq_max_us=d;   /* wall time, TIM16 preemption included */
+ if(APP_DIAG860){uint32_t d=hw_micros()-t0;if(d>watch_irq_max_us)watch_irq_max_us=d;}   /* wall time, TIM16 preemption included */
 }
 #endif
 static bool watch_stop(void){if(!APP_FAST_START)return false;uint32_t irq=platform_irq_save();watch_on=false;bool sent=watch_sent;platform_irq_restore(irq);return sent;}
@@ -199,7 +218,7 @@ void TIM16_IRQHandler(void){
  /* fast10 (review F-6): a stalled main loop cannot act on loader_requested itself (and this tick keeps the IWDG fed): act now.
   * fast11 (owner: "a hung servo should reboot back into its firmware"): once healthy, reboot this application (recorded,
   * read 1112); before that, or after 5 quick hangs in a row, the loader as before (platform_hang_reset). */
- if((uint32_t)(start-main_progress_us)>MAIN_STALL_US){request_loader();app_fault(&app,APP_FAULT_TIMEOUT);platform_hang_reset(PLATFORM_RESET_STALL);}
+ if((uint32_t)(start-main_progress_us)>MAIN_STALL_US+main_stall_allow_us){request_loader();app_fault(&app,APP_FAULT_TIMEOUT);platform_hang_reset(PLATFORM_RESET_STALL);}
  int32_t delta=(int32_t)(start-next_tick_us);uint32_t late=delta>0?(uint32_t)delta:0;
  /* Review 2026-11-20: the skipped period(s) are the misses; the period serviced now is judged by its own
   * deadline below (elapsed/pending checks). Marking it missed here too counted 51 late releases as 102. */
@@ -271,7 +290,7 @@ static void scan_stack_off(void){uint32_t irq=platform_irq_save();bool eligible=
 /* FW231 diagnostic reads: one snapshot of 32-bit words under PRIMASK, the length picks how many (flash). 0xff: not one.
  * 860 (12/20 B) encoder STATUS, status reads, fails, transfer fails, angle-word high bits.  852 (16 B) deadline budget.
  * 844 (4 B) baud word.  1000 (64 B) bus diagnostics, word 0 = ID | NV ID<<8 | devcfg state<<16 | start-up baud code<<18
- *   (3/4/5) | boot state<<21 (0 none,1 waiting,2 switched,3 rescued) | ABI 2<<24.
+ *   (0..6) | boot state<<21 (0 none,1 waiting,2 switched,3 rescued) | ABI 2<<24.
  * 1072 (16 B) lease: ms (0 off), action (0 OFF/1 hold), state (0 off,1 running,2 expired)|expiries<<8, ms since renewal.
  * 1064 (16/24/32/48 B) reply timing since the last reset (write 1064 <- 0): max request end -> TX start (direct, direct
  *   while armed), max predecessor status -> TX start (chained), longest PRIMASK section; 24 B adds max request end ->
@@ -293,23 +312,35 @@ static uint8_t read_words(uint16_t a,uint16_t n,uint8_t *out){
  case 860u:v[0]=app.encoder_status;v[1]=status_reads;v[2]=status_fails;v[3]=sensing_transfer_fails;v[4]=encoder_high_bits;ok=n==12u||n==20u;break;
 #endif
  case 1112u:platform_reset_info(v);ok=n==12u;break;   /* fast11: last reset cause, hang reboots, quick-hang streak */
+ case 1136u:v[0]=loader_crc;v[1]=APP_LOADER_BYTES;ok=n==8u;break;   /* read 1136: see read_atomic */
+ case 1048u:devcfg_copy((uint8_t *)v);ok=n==BUS_DEVCFG_BYTES;break;
+#if APP_IDLOG
+ case 1144u:id_read((uint8_t *)v);ok=n==8u;break;   /* fast17: ID log state */
+ case 1148u:v[0]=id_log.value[IDLOG_TYPE_BAUD]|((uint32_t)bus_baud_code(boot_bps)<<8)|((uint32_t)baud_source<<16)|((uint32_t)baud.boot_state<<24);ok=n==4u;break;   /* fast18 */
+#endif
  case 1120u:v[0]=FW231_RELEASE|((uint32_t)FW231_VARIANT<<16)|(FW231_ABI<<24);v[1]=FW_SOURCE_ID;v[2]=v[3]=0u;ok=n==16u;break;   /* fast12: release ID */
  case 852u:v[0]=deadline.total;v[1]=deadline.window;v[2]=deadline.window_max;v[3]=DEADLINE_MISS_LIMIT|(DEADLINE_WINDOW<<16);ok=n==16u;break;
  case 844u:v[0]=bus_baud_word(&baud);ok=n==4u;break;
  case 1000u:{uint32_t c[PLATFORM_UART_COUNTS];platform_uart_counts(c);
-  v[0]=bus_id|((uint32_t)app.nv_config.id<<8)|((uint32_t)devcfg_state<<16)|((uint32_t)bus_baud_index(boot_bps)<<18)|((uint32_t)baud.boot_state<<21)|(FW231_ABI<<24);v[1]=bus_baud_word(&baud);
+  v[0]=bus_id|((uint32_t)app.nv_config.id<<8)|((uint32_t)devcfg_state<<16)|((uint32_t)bus_baud_code(boot_bps)<<18)|((uint32_t)baud.boot_state<<21)|(FW231_ABI<<24);v[1]=bus_baud_word(&baud);
   for(unsigned i=0;i<6u;i++)v[2+i]=c[i];
   v[8]=reply.direct;v[9]=reply.chained;v[10]=reply.fallback;v[11]=reply.slotted;v[12]=reply.superseded;v[13]=reply.statuses;v[14]=reply.deferrals;v[15]=(baud.switches&0xffffu)|(baud.reverts<<16);ok=n==64u;break;}
  case 1072u:v[0]=lease.ms;v[1]=lease.action;v[2]=lease.state|(lease.expiries<<8);v[3]=lease.state==BUS_LEASE_RUNNING?(hw_micros()-lease.last_us)/1000u:0u;ok=n==16u;break;
  case 1064u:v[0]=reply.lat_direct_max;v[1]=0u;v[2]=reply.lat_chain_max;v[3]=platform_irq_max_us();v[4]=reply.pred_done_max;v[5]=reply.late_chains;
+#if APP_DIAG860
   v[6]=v[7]=v[8]=v[9]=0u;v[10]=platform_uart_rx_backlog_max();
   v[11]=(parse_gap_resets&0xffu)|((parse_loss_resets&0xffu)<<8)|(status_crc_fails<<16);v[12]=platform_irq_max_site();ok=n==16u||n==24u||n==32u||n==48u||n==52u;break;
+#else
+  ok=n==16u||n==24u;break;   /* fast18: performance images keep the 16 and 24 B forms (openxl330 0.2.1 reads 24) */
+#endif
+#if APP_DIAG860   /* fast18 (flash): read 1080 and the long forms of read 1064 are logging-build reads */
  case 1080u:v[0]=reply.gap_min_us|((uint32_t)fast_start<<31);v[1]=reply.fast_sent;v[2]=reply.fast_dropped;v[3]=fast_bad;v[4]=watch_started;v[5]=watch_irq_max_us;
   v[6]=fast_armed;v[7]=fast_superseded;v[8]=fsr_seen;v[9]=fsr_rows;v[10]=hdr_missed;v[11]=parse_dropped;ok=n==16u||n==24u||n==32u||n==48u;break;
+#endif
  default:platform_irq_restore(irq);return 0xffu;
  }
  platform_irq_restore(irq);if(!ok||!out)return 5;
- for(unsigned i=0;i<n;i++)out[i]=(uint8_t)(v[i>>2]>>(8u*(i&3u)));return 0;
+ const uint8_t *b=(const uint8_t *)v;for(unsigned i=0;i<n;i++)out[i]=b[i];return 0;   /* little-endian words */
 }
 static uint8_t read_atomic(void *ctx,uint16_t a,uint16_t n,uint8_t *out){
  uint8_t w=read_words(a,n,out);if(w!=0xffu)return w;
@@ -317,16 +348,13 @@ static uint8_t read_atomic(void *ctx,uint16_t a,uint16_t n,uint8_t *out){
  if(APP_MOTION&&a==MOTION_ADDRESS){if(n!=MOTION_BYTES||!out)return 5;uint32_t irq=platform_irq_save();
   motion_in m={app.position_counts,app.control.v_hat_q16,app_planned_accel(&app),app.actual_pwm,(uint16_t)(app.adc.voltage_decivolts*100u),app.adc.current_magnitude_ma,app.enabled};
   platform_irq_restore(irq);motion_block(&m,out);return 0;}
- if(a==1048u){if(n!=BUS_DEVCFG_BYTES||!out)return 5;devcfg_copy(out);return 0;}
 #if APP_IDLOG
- if(a==1144u){if(n!=8u||!out)return 5;id_read(out);return 0;}   /* fast17: ID log state */
 #endif
  /* read 1136 (8 B): CRC-32 of the retained loader and its size. A0 never reads that region (fast12). DEFINITION, stable across
   * releases: CRC-32/ISO-HDLC = zlib.crc32 (reflected polynomial 0xEDB88320, init 0xFFFFFFFF, final XOR 0xFFFFFFFF) over the
   * 16384 bytes 0x08000000..0x08003FFF in address order; word 1 = 16384. fast13 (owner: "we want that"): computed once at
   * boot (the loader cannot change while this firmware runs), so the read answers at once; fast12 computed it per read
   * (about 13 ms in the main loop on hardware). */
- if(a==1136u){if(n!=8u||!out)return 5;const uint32_t v[2]={loader_crc,APP_LOADER_BYTES};for(unsigned i=0;i<8u;i++)out[i]=(uint8_t)(v[i>>2]>>(8u*(i&3u)));return 0;}
  if(APP_LAB&&a==976u){if(n!=68u||!out)return 5;uint32_t irq=platform_irq_save();cmd_trace_t c=cmd_trace;uint32_t now=hw_micros();platform_irq_restore(irq);const uint32_t *w=(const uint32_t *)&c;
   for(unsigned i=0;i<17u;i++){uint32_t v=i<16u?w[i]:now;out[4*i]=(uint8_t)v;out[4*i+1]=(uint8_t)(v>>8);out[4*i+2]=(uint8_t)(v>>16);out[4*i+3]=(uint8_t)(v>>24);}return 0;}
  if(APP_DAQ&&a==1536u){if(!n||n>DXL_MAX_READ||n%APP_RECORD_BYTES)return 5;for(uint16_t i=0;i<n;i+=APP_RECORD_BYTES){uint32_t irq=platform_irq_save();uint8_t result=app_read(ctx,a,APP_RECORD_BYTES,out+i);platform_irq_restore(irq);if(result)return result;}return 0;}
@@ -361,7 +389,6 @@ static uint8_t write_traced(void *ctx,uint16_t a,uint16_t n,const uint8_t *in){
  irq=platform_irq_save();if(r)cmd_trace=prior;else cmd_trace.commit_us=hw_micros();platform_irq_restore(irq);
  return r;
 }
-static uint32_t get32(const uint8_t *p){return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
 static uint8_t write_untraced(void *ctx,uint16_t a,uint16_t n,const uint8_t *in){
  if(!ctx||!in||!n)return 5;
  if(a==256u || a==272u || (a==64u && n==1u && in[0]==1u)){
@@ -393,7 +420,7 @@ static uint8_t write_untraced(void *ctx,uint16_t a,uint16_t n,const uint8_t *in)
   }
   return result;
  }
- if(a==844u){if(n!=4u)return 5;return bus_baud_request(&baud,get32(in));}   /* FW231: 1M/2M/3M, also broadcast and while armed; confirm-or-revert */
+ if(a==844u){if(n!=4u)return 5;return bus_baud_request(&baud,get32(in));}   /* FW231: fast18 any stock rate, also broadcast and while armed; confirm-or-revert */
  if(a==65u){if(n!=1u)return 5;if(in[0]>1u)return 4;led_done=true;led_on=in[0]!=0u;platform_led(led_on);return 0;}  /* FW231: stock LED */
  if(APP_DIAG860&&a==1080u){if(n!=4u)return 5;uint32_t v=get32(in);   /* fast17: test knob, logging builds */
   if(v>2000u)return 4;reply.gap_min_us=v;return 0;}   /* FW231: chain/segment gap floor in us, RAM only (0 = 40 us default; never below 1 byte) */
@@ -412,6 +439,7 @@ static uint8_t write_atomic(void *ctx,uint16_t a,uint16_t n,const uint8_t *in){
  if(a==1072u)return bus_lease_config(&lease,in,n,hw_micros());
 #if APP_IDLOG
  if(a==1144u)return id_write(in,n);   /* fast17: set ID (unicast, OFF only; in flash before the reply) */
+ if(a==1148u)return set_write(in,n);  /* fast18: save the start-up baud (OFF only; unicast or broadcast) */
 #endif
  if(a==1076u){if(n!=1u)return 5;if(!cmd_broadcast)bus_lease_renew(&lease,hw_micros());return 0;}
  /* fast10 (review F-2): only while ARMED (holding). Disarmed (OFF written or a fault) a new target must be accepted, else the
@@ -440,8 +468,10 @@ void firmware_main(void){
  {uint8_t block[BUS_DEVCFG_BYTES];devcfg_copy(block);bus_id=bus_devcfg_resolve(block,app.nv_config.id,&devcfg_state);boot_bps=bus_devcfg_boot_baud(block);}
 #if APP_IDLOG
  idlog_scan(&id_log);bus_id=id_resolve(&id_source);   /* fast17: a logged ID wins */
+ log_wrp=idlog_wrp(hw_read32(0x4002202cu),hw_read32(0x40022030u));   /* fast18: FLASH_WRP1AR / WRP1BR, read only */
+ baud_source=boot_bps!=BUS_BOOT_BAUD;uint8_t saved=id_log.value[IDLOG_TYPE_BAUD];if(saved!=IDLOG_NONE){boot_bps=bus_baud_bps(saved);baud_source=2u;}   /* fast18: a saved rate wins */
 #endif
- bus_reply_init(&reply);bus_baud_init(&baud);app.nv.bytes[7]=bus_id;app.nv.bytes[8]=bus_baud_index(baud.current);
+ bus_reply_init(&reply);bus_baud_init(&baud);app.nv.bytes[7]=bus_id;app.nv.bytes[8]=bus_baud_code(baud.current);
 
  if(!bridge_ok||!sensor_ok)app_fault(&app,APP_FAULT_SENSOR);uint32_t shpr=hw_read32((uintptr_t)0xe000ed20u);hw_write32((uintptr_t)0xe000ed20u,(shpr&~(255u<<16))|(192u<<16));hw_write32((uintptr_t)0xe000ed04u,1u<<27);boot_us=hw_micros();main_progress_us=boot_us;bus_baud_boot(&baud,boot_bps,boot_us);next_tick_us=platform_control_timer_start()+APP_PERIOD_US;platform_irq_enable();platform_watchdog_start();   /* fast12: IWDG on (2 s) */
  uint16_t have=0,total=0,pending_size=0;uint32_t last_byte_us=boot_us,rx_loss_seen=platform_uart_rx_loss();bool pending_loader=false,pending_reboot=false,pending_fast=false;uint16_t skip_left=0,fast_after=0;uint32_t hdr=0;bool healthy_marked=false,long_run_marked=false;
@@ -478,14 +508,15 @@ void firmware_main(void){
    * held us count as bus activity (hardware 2026-11-20, bus2-03: 81 replies went out after "idle" checks
    * made with bytes of the predecessor still unread). It is parsed below, in order, as before. */
   if(rxi==rxn){rxi=0;rxn=platform_uart_read(rxb,sizeof rxb);
-   if(rxn){if((have||skip_left)&&(uint32_t)(now-last_byte_us)>=FRAME_GAP_US){if(have)parse_gap_resets++;have=total=0;skip_left=0;}last_byte_us=now;
-    uint32_t loss=platform_uart_rx_loss();if(loss!=rx_loss_seen){rx_loss_seen=loss;if(have)parse_loss_resets++;have=total=0;skip_left=0;}}}   /* bytes were lost: resync on the next header */
+   if(rxn){if((have||skip_left)&&(uint32_t)(now-last_byte_us)>=bus_frame_gap_us(baud.current)){if(APP_DIAG860&&have)parse_gap_resets++;have=total=0;skip_left=0;}last_byte_us=now;
+    uint32_t loss=platform_uart_rx_loss();if(loss!=rx_loss_seen){rx_loss_seen=loss;if(APP_DIAG860&&have)parse_loss_resets++;have=total=0;skip_left=0;}}}   /* bytes were lost: resync on the next header */
   bool rx_held=rxi<rxn;
   if(pending_size){uint32_t irq=platform_irq_save();if(!watch_sent&&bus_reply_abandon(&reply,now,last_byte_us,rx_held)){watch_on=false;pending_size=0;pending_fast=false;}platform_irq_restore(irq);}   /* Fast Sync Read: predecessor never completed */
   if(pending_size && bus_reply_due(&reply,now,last_byte_us,rx_held,baud.current)){if(reply.kind!=BUS_REPLY_DIRECT&&watch_stop())continue;   /* the IRQ sent it */
    uint32_t t0=hw_micros();bool deferred=false;
    /* group replies claim the line only if it is quiet right then (review): else parse what arrived, decide again */
-   bool sent=reply.kind==BUS_REPLY_DIRECT?platform_uart_transmit(work_reply,pending_size):platform_uart_transmit_if_quiet(work_reply,pending_size,&deferred);
+   main_stall_allow_us=bus_wire_us(pending_size,baud.current);   /* fast18: the blocking send is progress (9600: up to ~0.7 s) */
+   bool sent=reply.kind==BUS_REPLY_DIRECT?platform_uart_transmit(work_reply,pending_size):platform_uart_transmit_if_quiet(work_reply,pending_size,&deferred);main_stall_allow_us=0u;
    if(deferred){last_byte_us=hw_micros();continue;}
    bus_reply_sent(&reply,t0);pending_size=0;have=total=0;last_byte_us=hw_micros();   /* fast10 (review F-4): the TX just ended */
    /* Fast Sync Read: RE was off during our part, and the rest of the packet is unstuffed: skip it, never hunt in it */
@@ -495,9 +526,9 @@ void firmware_main(void){
    uint8_t why=bus_baud_switch_ready(&baud)?1u:bus_baud_boot_due(&baud,now)?2u:bus_baud_revert_due(&baud,now)?3u:0u;
    if(why){bool ok=platform_uart_set_baud(why==1u?baud.target:why==2u?baud.boot_target:baud.previous);platform_uart_rx_discard();uint32_t t=hw_micros();
     if(why==1u)bus_baud_switched(&baud,ok,t);else if(why==2u)bus_baud_boot_done(&baud,ok);else bus_baud_reverted(&baud,ok,t);
-    app.nv.bytes[8]=bus_baud_index(baud.current);have=total=0;skip_left=0;rxn=rxi=0;continue;}
+    app.nv.bytes[8]=bus_baud_code(baud.current);have=total=0;skip_left=0;rxn=rxi=0;continue;}
   }
-  if(!rx_held){if((have||skip_left)&&(uint32_t)(now-last_byte_us)>=FRAME_GAP_US){if(have)parse_gap_resets++;have=total=0;skip_left=0;}
+  if(!rx_held){if((have||skip_left)&&(uint32_t)(now-last_byte_us)>=bus_frame_gap_us(baud.current)){if(APP_DIAG860&&have)parse_gap_resets++;have=total=0;skip_left=0;}
    /* stack-watermark scan (~200 us) only on a quiet bus: never between the bytes of a frame or while a reply waits.
     * FW231: LAB builds only (its one reader is the lab read 896). */
    if(APP_LAB&&!have&&!pending_size&&(uint32_t)(now-last_byte_us)>=2000u){scan_stack_off();}
@@ -510,23 +541,23 @@ void firmware_main(void){
    * Model: tests/test_fsr_loop.c. */
   if(APP_FAST_START&&watch_sent)continue;
   do{uint8_t byte=rxb[rxi++];   /* inner loop: 'continue' takes the next received byte */
-  hdr=(hdr<<8)|byte;if(hdr==0xfffffd00u&&!skip_left&&have!=3u)hdr_missed++;   /* a packet start the parser was not ready for */
+  if(APP_DIAG860){hdr=(hdr<<8)|byte;if(hdr==0xfffffd00u&&!skip_left&&have!=3u)hdr_missed++;}   /* a packet start the parser was not ready for */
   /* Fast Sync Read follower: check the shared packet byte by byte (from its first 0xFF) up to our segment */
   if(pending_size&&reply.kind==BUS_REPLY_FAST&&!reply.triggered){uint8_t st=bus_fast_feed(&fastw,byte);
    if(st==BUS_FAST_READY){bus_fast_seal(&fastw,work_reply,pending_size);bus_reply_trigger(&reply,last_byte_us);}
-   else if(st==BUS_FAST_FAILED&&!watch_stop()){pending_size=0;pending_fast=false;bus_reply_done(&reply);fast_bad++;}}
+   else if(st==BUS_FAST_FAILED&&!watch_stop()){pending_size=0;pending_fast=false;bus_reply_done(&reply);if(APP_DIAG860)fast_bad++;}}
   if(skip_left){skip_left--;continue;}
   if(have==0){if(byte==0xff){frame[have++]=byte;frame_start_us=now;}continue;}if(have==1){if(byte==0xff)frame[have++]=byte;else have=0;continue;}if(have==2){if(byte==0xfd)frame[have++]=byte;else have=byte==0xff?2:0;continue;}if(have==3&&byte!=0){have=byte==0xff?1:0;continue;}frame[have++]=byte;
-  if(have==7){uint16_t len=(uint16_t)(frame[5]|((uint16_t)frame[6]<<8));if(len<3||len>DXL_MAX_WIRE-7){if(len>DXL_MAX_WIRE-7&&frame[4]==0xfeu)skip_left=len;else parse_dropped++;have=total=0;continue;}   /* long broadcast-ID frame (Fast Sync Read status is unstuffed): skip it whole */total=(uint16_t)(len+7);}
+  if(have==7){uint16_t len=(uint16_t)(frame[5]|((uint16_t)frame[6]<<8));if(len<3||len>DXL_MAX_WIRE-7){if(len>DXL_MAX_WIRE-7&&frame[4]==0xfeu)skip_left=len;else if(APP_DIAG860)parse_dropped++;have=total=0;continue;}   /* long broadcast-ID frame (Fast Sync Read status is unstuffed): skip it whole */total=(uint16_t)(len+7);}
   if(!total||have!=total)continue;frame_done_us=last_byte_us;
   uint8_t instruction=frame[7];
   /* FW231: another servo's status packet. It confirms a new baud and can release our chained reply. */
-  if(instruction==0x55u){if(frame_crc_ok(frame,have)){bus_baud_frame(&baud);bus_observe_status(&reply,frame[4],last_byte_us);}else status_crc_fails++;have=total=0;continue;}
+  if(instruction==0x55u){if(frame_crc_ok(frame,have)){bus_baud_frame(&baud);bus_observe_status(&reply,frame[4],last_byte_us);}else if(APP_DIAG860)status_crc_fails++;have=total=0;continue;}
   /* Any new CRC-valid instruction (for any ID) supersedes a pending group reply and confirms a new baud. */
-  bool wants=pending_size||bus_baud_wants_frames(&baud),crc_ok=(wants||instruction==0x8au)&&frame_crc_ok(frame,have);
-  if(instruction==0x8au){if(crc_ok)fsr_seen++;else parse_dropped++;}   /* fast9 diagnostics */
-  if(wants&&crc_ok){bus_baud_frame(&baud);if(pending_size&&watch_stop())watch_sent=false;   /* fast start off before dxl_process reuses work_reply */
-   if(pending_fast)fast_superseded++;   /* a Fast Sync Read row still pending when a new request came */
+  bool wants=pending_size||bus_baud_wants_frames(&baud),crc_ok=(wants||(APP_DIAG860&&instruction==0x8au))&&frame_crc_ok(frame,have);
+  if(APP_DIAG860&&instruction==0x8au){if(crc_ok)fsr_seen++;else parse_dropped++;}   /* fast9 diagnostics */
+  if(wants&&crc_ok){bus_baud_frame(&baud);if(instruction==1u&&(frame[4]==bus_id||frame[4]==0xfeu))bus_baud_rescue(&baud);   /* fast18: only a PING to us or broadcast holds 1M */if(pending_size&&watch_stop())watch_sent=false;   /* fast start off before dxl_process reuses work_reply */
+   if(APP_DIAG860&&pending_fast)fast_superseded++;   /* a Fast Sync Read row still pending when a new request came */
    if(bus_observe_instruction(&reply)){pending_size=0;pending_loader=pending_reboot=pending_fast=false;}}
  cmd_broadcast=frame[4]==0xfeu&&instruction==3u;   /* plain broadcast write: never renews a lease */
 #if APP_IDLOG
@@ -539,12 +570,12 @@ void firmware_main(void){
 #endif
   if(!result.valid_for_us)continue;bus_baud_frame(&baud);
   pending_size=result.reply_bytes;pending_loader=result.enter_loader;pending_reboot=result.reboot;pending_fast=pending_size&&result.fast;
-  if(pending_fast){fsr_rows++;fast_armed+=result.response_slot!=0u;fast_after=(uint16_t)(result.fast_len+7u-result.prior_bytes-result.fast_seg);   /* followers' bytes after ours */
+  if(pending_fast){if(APP_DIAG860){fsr_rows++;fast_armed+=result.response_slot!=0u;}fast_after=(uint16_t)(result.fast_len+7u-result.prior_bytes-result.fast_seg);   /* followers' bytes after ours */
    if(result.response_slot)bus_fast_begin(&fastw,result.prior_bytes,result.fast_seg,result.fast_len,result.prev_id);}
   if(pending_size){bus_reply_arm(&reply,&result,instruction,frame_done_us,baud.current);}else bus_reply_done(&reply);
   if(APP_FAST_START&&fast_start&&(reply.kind==BUS_REPLY_CHAIN||reply.kind==BUS_REPLY_FAST)){uint32_t irq=platform_irq_save();
    bus_watch_begin(&watch,reply.kind,reply.prev_id,&fastw);watch_cursor=platform_uart_rx_next()-(rxn-rxi);watch_len=pending_size;watch_sent=false;   /* right after the request: batch bytes not parsed yet included */
-   platform_uart_set_rto(reply.gap_us*(baud.current/1000000u));watch_on=true;platform_irq_restore(irq);}
+   platform_uart_set_rto(bus_rto_bits(reply.gap_us,baud.current));watch_on=true;platform_irq_restore(irq);}
   break;   /* a request was processed: back to the top for its reply */
   }while(rxi<rxn&&!(APP_FAST_START&&watch_sent));
  }

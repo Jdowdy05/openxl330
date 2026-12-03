@@ -72,9 +72,10 @@ def _census(wire, restore):
     out = {}
     try:
         for baud in CENSUS_BAUDS:
-            wire.set_baud(baud)
+            if not wire.try_baud(baud):                   # the adapter refuses this rate: skipped
+                continue
             try:
-                out[baud] = wire.scan(252)
+                out[baud] = wire.census(252)
             except BusUncertain as e:
                 raise InstallError(f'the census at {baud} baud failed: {e} Two servos at one ID collide (factory '
                                    f'servos all start at ID 1): give each servo its own ID in Dynamixel Wizard, '
@@ -112,6 +113,12 @@ def plan(censuses, *, allow_untested=False) -> dict:
         elif ping['model'] != install.SUPPORTED_MODEL:
             problems.append(f'ID {servo_id} at {baud} baud is model {ping["model"]}, not an XL330-M288 (model '
                             f'{install.SUPPORTED_MODEL}): unplug it')
+        elif ping['firmware'] == FW231 and baud == LOADER_BAUD:
+            problems.append(f'ID {servo_id} runs FW231 at {LOADER_BAUD} baud (set at runtime, or saved as its start-up '
+                            f'rate), where the loader sessions run: no FW231 servo was tested as a bystander there. '
+                            f'Move it to another rate first (`openxl330 save-baud --baud {LOADER_BAUD} --ids '
+                            f'{servo_id} --clear`, then a power cycle; if it still comes back at {LOADER_BAUD}, its '
+                            f'device block sets that rate: reinstall it with `openxl330 update`), or unplug it')
         elif ping['firmware'] == FW231:
             ours.append(dict(id=servo_id, baud=baud, firmware=FW231))
         else:
@@ -156,7 +163,8 @@ def _stopped(e, servo_id, done, rest):
 
 # ---------------------------------------------------------------- flash-all
 def flash_all(wire, *, confirm, release: str | Release | None = None, allow_untested: bool = False,
-              records: Path | None = None, on_progress=None, variant: str | None = None) -> dict:
+              records: Path | None = None, on_progress=None, variant: str | None = None, on_phase=None,
+              should_stop=None) -> dict:
     """EXPERIMENTAL. Install the bundled firmware on every stock XL330-M288 on the bus, one at a time in ID order;
     each keeps its ID and starts at 1 Mbaud. Servos already on FW231 are skipped.
 
@@ -170,13 +178,18 @@ def flash_all(wire, *, confirm, release: str | Release | None = None, allow_unte
     after the launch; its EEPROM 0..63 and torque enable 64 must be unchanged (other RAM differences are warnings). The
     first failed install, or a bystander that changed, stops the run (InstallError with the install's recovery command;
     `.installed` lists the IDs done before it). A final census checks that every installed
-    servo answers at 1 Mbaud on FW231. Returns {experimental, release, plan, installed, skipped, cancelled, final};
-    `installed` holds one summary per servo (id, baud, from_firmware, completed, fingerprint, run_dir, bystanders,
-    warnings). on_progress(servo_id, done_bytes, total_bytes) after every upload packet."""
+    servo answers at 1 Mbaud on FW231. Returns {experimental, release, plan, installed, skipped, cancelled,
+    not_started, final}; `installed` holds one summary per servo (id, baud, from_firmware, completed, fingerprint,
+    run_dir, bystanders, warnings). on_progress(servo_id, done_bytes, total_bytes) after every upload packet;
+    on_phase(servo_id, phase) as each install enters a phase (install.from_stock), ending in 'done' per servo.
+    should_stop() is called before each servo's install, never during one: True stops the run there (cancelled=True,
+    the remaining IDs in not_started), and the final census still runs."""
     if not callable(confirm):
         raise InvalidArgument('confirm must be a callable(plan) -> bool (nothing was sent)')
     install._check_bool(allow_untested, 'allow_untested')
     install._check_progress(on_progress)
+    install._check_progress(on_phase, 'on_phase')
+    install._check_progress(should_stop, 'should_stop')
     install._check_variant(variant, release)
     release = install._release(release if release is not None else
                                images.release_for(install.SUPPORTED_MODEL, variant or 'performance'))
@@ -184,7 +197,7 @@ def flash_all(wire, *, confirm, release: str | Release | None = None, allow_unte
     here = wire.port.baudrate
     the_plan = plan(_census(wire, here), allow_untested=allow_untested)
     result = dict(experimental=True, release=release.name, plan=the_plan, installed=[], skipped=the_plan['fw231'],
-                  cancelled=False, final=None)
+                  cancelled=False, not_started=[], final=None)
     if not the_plan['stock']:
         return result
     if not confirm(the_plan):
@@ -193,11 +206,14 @@ def flash_all(wire, *, confirm, release: str | Release | None = None, allow_unte
     ids = [entry['id'] for entry in the_plan['stock']]
     for k, entry in enumerate(the_plan['stock']):
         servo_id = entry['id']
+        if should_stop is not None and should_stop():
+            result['cancelled'], result['not_started'] = True, ids[k:]
+            break
         progress = None if on_progress is None else (lambda done, total, i=servo_id: on_progress(i, done, total))
         try:
             receipt = install._install_stock(wire, stock_id=servo_id, stock_baud=entry['baud'], release=release,
                                              allow_untested=allow_untested, records=records, on_progress=progress,
-                                             bystanders=True)
+                                             bystanders=True, on_phase=on_phase)
         except (InstallError, UnsupportedServo) as e:
             raise _stopped(e, servo_id, ids[:k], ids[k + 1:]) from e
         summary = dict(id=servo_id, baud=entry['baud'], from_firmware=entry['firmware'],

@@ -19,26 +19,27 @@ from openxl330 import errors, images
 from openxl330._protocol import framing, packets
 from openxl330.registers import DEVCFG_BYTES, DEVCFG_OFFSET, encode_release_id, parse_devcfg
 
-NAMES = ("fw231-comp2-fast17", "fw231-comp2-fast17-log", "fw231-comp2-fast17-m077", "fw231-comp2-fast17-m077-log")
-SOURCE_ID = 0x77E22D48
-# name: (raw bytes, raw sha256, upload bytes, upload sha256, padded sha256, upload CRC-16, variant, model, kind)
+NAMES = ("fw231-comp2-fast18", "fw231-comp2-fast18-log", "fw231-comp2-fast18-m077", "fw231-comp2-fast18-m077-log")
+SOURCE_ID = 0x4ACED1D9
+# name: (raw bytes, raw sha256, upload bytes, upload sha256, padded sha256, upload CRC-16, variant, model, kind,
+#        save_baud)
 PINS = {
-    "fw231-comp2-fast17": (38896, "65e34ddce379c43fd263f1fc47942100ee56d17907569f476baede144c5d1834", 38896,
-                           "cf08a04223e54e9edb264e6153da32343f15d4615668e80c5471cb65aa755ed2",
-                           "65e34ddce379c43fd263f1fc47942100ee56d17907569f476baede144c5d1834", 0xD9B8, "comp", 1200,
-                           "performance"),
-    "fw231-comp2-fast17-log": (39220, "541a259b645fc8a1765eec4fd68b149a5b3608990e88454224035f19a12d9fd0", 39224,
-                               "b85ab147b6f2dc794a2cc168bca9f8cbe803881f50be06969b80786f7ce56d99",
-                               "48da30c32efa983a9688d4c91713b3cb21e2a52b55010558aee7f7095262bfe9", 0xBFF5, "comp-log",
-                               1200, "logging"),
-    "fw231-comp2-fast17-m077": (38884, "f889fa18f2b097bf135a2dafa1677e0b00021a67f2b79a5fa28f58c8bc228c17", 38888,
-                                "57c1772259f8bbccd2d7d0a6f6ecc38446eefd3774229b0ab1ebb6520aa3c082",
-                                "05f554a0836ee37d0462ec8ff4dd8652d48684735a93cef00c8005aa8b676669", 0x608D, "comp-m077",
-                                1190, "performance"),
-    "fw231-comp2-fast17-m077-log": (39212, "b34964b96d19b9ea37884cb32e66bba5c83252c1f2f938e5de07b194dbac5aa1", 39216,
-                                    "2965a3d3d6dd1253076442afefcfa7f6821e32122aaa847b7e1c065c53301ce8",
-                                    "89897c3a9778c32fc7fd8e03a767b367043e78e258be6f24a8b7811ea253500b", 0x7A86,
-                                    "comp-m077-log", 1190, "logging"),
+    "fw231-comp2-fast18": (38148, "f52f98b55d46cbde80239826987f1fd2b93cc03b5e7e1addbf107ee418e2e8fc", 38152,
+                           "2bf602675ed5556348b8952eb511b3b2931cfc0575faad9fa0604eae72acc6ef",
+                           "f6d0cb650a5ed01334c3ac156a792aff856310627a1f1057531fb50e76aa4895", 0xD3D7, "comp", 1200,
+                           "performance", True),
+    "fw231-comp2-fast18-log": (38624, "76efed13a7f41e59b8a00e3f91841891ee8a2d7256ae38dae5039d62424928a6", 38624,
+                               "0dbbcb728ec9db216e79c2c09b03c12e43689cf495d94ef5754da6ff19e7cf7f",
+                               "76efed13a7f41e59b8a00e3f91841891ee8a2d7256ae38dae5039d62424928a6", 0x4B1B, "comp-log",
+                               1200, "logging", False),
+    "fw231-comp2-fast18-m077": (38140, "92844ecf6fb34e3bf026d67c80c8a6355f7e5c889bf33c33344dfa8d60d40515", 38152,
+                                "fe8b436e1b9600cf79d59c3840f41cb050c26f8d0065a7ef1ff6721fed1c672a",
+                                "5f7a20afdd9db58b1aa6f601e0f722d04363e24c90aaf1a3cd45ef51f1317808", 0xDA1F, "comp-m077",
+                                1190, "performance", True),
+    "fw231-comp2-fast18-m077-log": (38620, "75cdbd7580911c21a146b2c3877d0cd0f1797a691af5df5e414ae474b43439b2", 38624,
+                                    "716c5ac8e575f48efab4ce5393b1458c7fe773eaf083f81e4e64d8eea5a79beb",
+                                    "21ec0246731ceb8e58c1b6b7d86a7a18cb87862150ef6c93f763ec065f9a26ad", 0xF531,
+                                    "comp-m077-log", 1190, "logging", False),
 }
 ROOT = Path(__file__).resolve().parent.parent
 IMAGES = ROOT / "src" / "openxl330" / "images"
@@ -59,7 +60,7 @@ def _copy_release(name, tmp_path):
 
 
 def test_constants():
-    assert images.DEFAULT_RELEASE == "fw231-comp2-fast17"
+    assert images.DEFAULT_RELEASE == "fw231-comp2-fast18"
     assert not hasattr(images, "RELEASE_IDS"), "the release ID comes from the manifest only"
     assert images.RELEASES == NAMES
     assert images.release_names() == list(NAMES)
@@ -95,8 +96,8 @@ def test_release_encoded_matches_manifest(name):
 
 
 @pytest.mark.parametrize("name", NAMES)
-def test_fast17_pins_release_id_and_known_loaders(name):
-    raw_bytes, raw_sha, enc_bytes, enc_sha, padded_sha, crc, variant, model, kind = PINS[name]
+def test_fast18_pins_release_id_and_known_loaders(name):
+    raw_bytes, raw_sha, enc_bytes, enc_sha, padded_sha, crc, variant, model, kind, save_baud = PINS[name]
     m = _manifest(name)
     assert (m["raw_bytes"], m["raw_sha256"]) == (raw_bytes, raw_sha)
     assert (m["encoded_bytes"], m["encoded_sha256"]) == (enc_bytes, enc_sha)
@@ -105,8 +106,9 @@ def test_fast17_pins_release_id_and_known_loaders(name):
     release = images.Release(name)
     assert release.packaged().crc16 == crc
     rid = release.release_id
-    assert rid == dict(number=17, variant=variant, abi=5, source_id=SOURCE_ID)
-    assert (m["release_number"], m["abi"], release.model, release.kind) == (17, 5, model, kind)
+    assert rid == dict(number=18, variant=variant, abi=6, source_id=SOURCE_ID)
+    assert (m["release_number"], m["abi"], release.model, release.kind) == (18, 6, model, kind)
+    assert release.save_baud is save_baud and m["save_baud"] is save_baud and release.set_id is save_baud
     assert encode_release_id(**rid)[:8] in release.raw, "the program carries the words read 1120 reports"
     assert m["known_loaders"] == {"b6934188": "retained ROBOTIS loader v6"}
     assert release.known_loaders == {0xB6934188: "retained ROBOTIS loader v6"}
@@ -263,10 +265,6 @@ def _check_archive(files, images_prefix, codec_scan, readout_scan, *, banner=Non
     }
     private_markers = [
         b"/" + b"users/",
-        b"xl330-firmware" + b"-flash",
-        b"neuro" + b"adaptive",
-        b"unit" + b"b",
-        b"jor" + b"dan",
     ]
     images_expected = {
         f"{images_prefix}/{release}/{filename}"

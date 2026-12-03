@@ -122,6 +122,8 @@ static bool timer_configuration_matches(void)
 
 bool bridge_init(void)
 {
+    const uintptr_t tim1_base = boot_peripheral_base(TIM1);
+
     bridge_early_off();
     initialized = false;
     applied = 0;
@@ -131,30 +133,30 @@ bool bridge_init(void)
     modify(RCC + 0x30u, TIM1_CLOCK, 0u);
     hw_write32(GPIOB + BRR, DIRECTION_PIN);
     gpio_mode(GPIOB, 2u, 1u);
-    hw_write32(TIM1 + CR1, 0u);
-    hw_write32(TIM1 + DIER, 0u);
-    hw_write32(TIM1 + CCER, 0u);
-    hw_write32(TIM1 + BDTR, 0u);
-    hw_write32(TIM1 + PSC, 3u);
-    hw_write32(TIM1 + ARR, 479u);                  /* 64MHz / (3+1) / 480 = 33.333kHz */
-    hw_write32(TIM1 + RCR, 0u);
-    hw_write32(TIM1 + CCR1, 0u);
-    hw_write32(TIM1 + CCMR1, 0x68u);               /* PWM1, preload, active high */
-    hw_write32(TIM1 + CR2, 0u);
-    hw_write32(TIM1 + SMCR, 0u);
-    /* RM0454 AF1/AF2 reset routing: external BKIN/BKIN2 enabled, no inversion.
-     * Physical break wiring is unverified; these are stock/reset semantics. */
-    hw_write32(TIM1 + AF1, 1u);
-    hw_write32(TIM1 + AF2, 1u);
-    hw_write32(TIM1 + BDTR, STOCK_BREAK_MANUAL);    /* AOE=0, MOE=0, DTG=0 */
-    hw_write32(TIM1 + EGR, 1u);
-    hw_write32(TIM1 + SR, 0u);
+    /* Program the stopped timer in order. CCR1 stays zero and both output enables
+     * stay clear. The wider BDTR write below sets the original break routing. */
+    hw_write32(tim1_base + CR1, 0u);
+    hw_write32(tim1_base + DIER, 0u);
+    hw_write32(tim1_base + CCER, 0u);
+    hw_write32(tim1_base + BDTR, 0u);
+    hw_write32(tim1_base + PSC, 3u);   /* 64 MHz / 4 / 480 */
+    hw_write32(tim1_base + ARR, 479u);
+    hw_write32(tim1_base + RCR, 0u);
+    hw_write32(tim1_base + CCR1, 0u);
+    hw_write32(tim1_base + CCMR1, 0x68u); /* PWM1 with preload */
+    hw_write32(tim1_base + CR2, 0u);
+    hw_write32(tim1_base + SMCR, 0u);
+    hw_write32(tim1_base + AF1, 1u);
+    hw_write32(tim1_base + AF2, 1u);
+    hw_write32(tim1_base + BDTR, STOCK_BREAK_MANUAL);    /* AOE=0, MOE=0, DTG=0 */
+    hw_write32(tim1_base + EGR, 1u);
+    hw_write32(tim1_base + SR, 0u);
     modify(GPIOA + AFRH, 15u, 2u);
     gpio_mode(GPIOA, 8u, 2u);
-    hw_write32(TIM1 + CR1, 0x80u);                 /* preload, stopped */
+    hw_write32(tim1_base + CR1, 0x80u);                 /* preload, stopped */
     if (!timer_configuration_matches() ||
-        hw_read32(TIM1 + CCR1) != 0u || hw_read32(TIM1 + CCER) != 0u ||
-        (hw_read32(TIM1 + BDTR) & (MOE | AOE)) != 0u ||
+        hw_read32(tim1_base + CCR1) != 0u || hw_read32(tim1_base + CCER) != 0u ||
+        (hw_read32(tim1_base + BDTR) & (MOE | AOE)) != 0u ||
         (hw_read32(GPIOA + ODR) & GATE_PIN) != 0u) {
         return fail(BRIDGE_FAULT_READBACK);
     }

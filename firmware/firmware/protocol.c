@@ -136,19 +136,16 @@ static dxl_result finish_range(const dxl_io *io, uint8_t id, uint8_t alert,
     const bool reply_needed = !writing || !broadcast;
     /* Every ACK/error status is exactly 11 bytes, independent of error code. */
     if (reply_needed && (!out || cap < 11)) return result;
-    if (error) {
-        if (reply_needed) result.reply_bytes = status(id, alert, error, 0, 0, out, cap);
-        return result;
+    const uint8_t *data = 0;       /* fast18 (flash): one status call for every outcome, same replies */
+    uint16_t n = 0;
+    if (!error) {
+        if (writing) error = io->write ? io->write(io->context, row->address, row->size, body + row->data_offset) : 7;
+        else {
+            error = io->read ? io->read(io->context, row->address, row->size, protocol_read_scratch) : 7;
+            if (!error) { data = protocol_read_scratch; n = row->size; }
+        }
     }
-    if (writing) {
-        error = io->write ? io->write(io->context, row->address, row->size,
-                                      body + row->data_offset) : 7;
-        if (reply_needed) result.reply_bytes = status(id, alert, error, 0, 0, out, cap);
-    } else {
-        error = io->read ? io->read(io->context, row->address, row->size, protocol_read_scratch) : 7;
-        result.reply_bytes = status(id, alert, error, error ? 0 : protocol_read_scratch,
-                                    error ? 0 : row->size, out, cap);
-    }
+    if (reply_needed) result.reply_bytes = status(id, alert, error, data, n, out, cap);
     return result;
 }
 
@@ -201,6 +198,9 @@ dxl_result dxl_process(const dxl_io *io, uint8_t *wire, uint16_t n,
     const bool broadcast = wire[4] == 0xfe;
     if (wire[4] != id && !broadcast) return result;
     uint8_t *body=wire+7; /* CRC checked before leftward mutation. */
+    uint8_t error = 5, identity[3];      /* fast18 (flash): the replies below share one status call (reply:) */
+    const uint8_t *data = 0;
+    uint16_t size = 0;
     uint16_t used = 0;
     for (uint16_t at = 7; at < n - 2; at++) {
         /* Wire size has already bounded the maximum possible decoded body. */
@@ -219,11 +219,9 @@ dxl_result dxl_process(const dxl_io *io, uint8_t *wire, uint16_t n,
         const bool is_sync = instruction == 0x82 || instruction == 0x83 || instruction == 0x8a;
         const bool complete = select_rows(body, used, !is_sync, group_write, id, &row);
         if (!complete) {
-            if (!broadcast) {
-                result.valid_for_us = true;
-                result.reply_bytes = status(id, alert, 5, 0, 0, out, cap);
-            }
-            return result;
+            if (broadcast) return result;
+            result.valid_for_us = true;
+            goto reply;                                  /* 5 */
         }
         if (!row.found) return result;
         /* fast10 (review F-3): our ID twice in a Sync/Bulk Read stays silent, like 0x8A. An error-5 reply here was the
@@ -245,23 +243,21 @@ dxl_result dxl_process(const dxl_io *io, uint8_t *wire, uint16_t n,
     switch (instruction) {
     case 1: {
         if (used != 1) {
-            if (broadcast) return (dxl_result){0,false,false,false,0,false,0xff,0,false,0,0};
-            result.reply_bytes = status(id, alert, 5, 0, 0, out, cap);
-            return result;
+            if (broadcast) { result.valid_for_us = false; return result; }   /* the untouched result */
+            goto reply;                                  /* 5 */
         }
-        const uint8_t identity[3] = {(uint8_t)io->model,
-                                     (uint8_t)(io->model >> 8), io->firmware};
+        identity[0] = (uint8_t)io->model; identity[1] = (uint8_t)(io->model >> 8); identity[2] = io->firmware;
         result.group_reply = broadcast;
         result.response_slot = broadcast ? id : 0;
-        result.reply_bytes = status(id, alert, 0, identity, 3, out, cap);
-        return result;
+        error = 0; data = identity; size = 3;
+        goto reply;
     }
     case 2:
     case 3: {
         const bool writing = instruction == 3;
         if ((!writing && used != 5) || (writing && used < 4)) {
-            if (!broadcast) result.reply_bytes = status(id, alert, 5, 0, 0, out, cap);
-            return result;
+            if (broadcast) return result;
+            goto reply;                                  /* 5 */
         }
         const owned_row row = {little16(body + 1),
                                writing ? (uint16_t)(used - 3) : little16(body + 3),
@@ -270,10 +266,9 @@ dxl_result dxl_process(const dxl_io *io, uint8_t *wire, uint16_t n,
                              broadcast, 0, out, cap);
     }
     case 0xa0: {
-        uint8_t error = 0;
+        error = 0;
         if (used != 7) error = 5;
         uint32_t address = 0;
-        uint16_t size = 0;
         if (!error) {
             address = little32(body + 1);
             size = little16(body + 5);
@@ -282,17 +277,12 @@ dxl_result dxl_process(const dxl_io *io, uint8_t *wire, uint16_t n,
                      size > 0x08010000u - address) error = 4;
             else if (!io->flash_read) error = 7;
         }
-        if (error) {
-            result.reply_bytes = status(id, alert, error, 0, 0, out, cap);
-            return result;
-        }
+        if (error) { size = 0; goto reply; }
         /* Success starts 55 00/80, so at most floor(size/3) stuffed bytes. */
         if (!out || (uint32_t)size + size / 3u + 11u > cap) return result;
-        uint8_t *data = protocol_read_scratch;
-        error = io->flash_read(io->context, address, size, data);
-        result.reply_bytes = status(id, alert, error, error ? 0 : data,
-                                    error ? 0 : size, out, cap);
-        return result;
+        error = io->flash_read(io->context, address, size, protocol_read_scratch);
+        if (error) size = 0; else data = protocol_read_scratch;
+        goto reply;
     }
     case 8:
     case 0xf9:
@@ -303,7 +293,10 @@ dxl_result dxl_process(const dxl_io *io, uint8_t *wire, uint16_t n,
         else result.reboot = used == 1 && result.reply_bytes != 0;
         return result;
     default:
-        result.reply_bytes = status(id, alert, 2, 0, 0, out, cap);
-        return result;
+        error = 2;
+        goto reply;
     }
+reply:
+    result.reply_bytes = status(id, alert, error, data, size, out, cap);
+    return result;
 }

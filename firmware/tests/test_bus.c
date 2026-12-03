@@ -32,11 +32,32 @@ static uint16_t frame(uint8_t *w, uint8_t id, const uint8_t *body, uint16_t n)
 static void timing_helpers(void)
 {
     CHECK(bus_baud_supported(1000000u) && bus_baud_supported(2000000u) && bus_baud_supported(3000000u));
-    CHECK(!bus_baud_supported(57600u) && !bus_baud_supported(4000000u) && !bus_baud_supported(0u));
+    CHECK(!bus_baud_supported(1234567u) && !bus_baud_supported(4500000u) && !bus_baud_supported(0u) && !bus_baud_supported(19200u));
     CHECK(bus_byte_ns(1000000u) == 10000u && bus_byte_ns(2000000u) == 5000u && bus_byte_ns(3000000u) == 3360u);
     CHECK(bus_wire_us(27u, 1000000u) == 270u && bus_wire_us(27u, 3000000u) == 91u && bus_wire_us(1u, 3000000u) == 4u);
     CHECK(bus_idle_us(1000000u) == 30u && bus_idle_us(3000000u) == 20u && bus_idle_us(2000000u) == 20u);
-    CHECK(bus_baud_index(1000000u) == 3u && bus_baud_index(2000000u) == 4u && bus_baud_index(3000000u) == 5u);
+    CHECK(bus_baud_code(1000000u) == 3u && bus_baud_code(2000000u) == 4u && bus_baud_code(3000000u) == 5u);
+}
+
+/* fast18 (v1.1 Stage 6): the stock XL330 rate set, code = stock baud code (EEPROM address 8). */
+static void rate_table(void)
+{
+    static const uint32_t bps[7] = {9600u, 57600u, 115200u, 1000000u, 2000000u, 3000000u, 4000000u};
+    static const uint32_t ns[7] = {1041667u, 173611u, 86806u, 10000u, 5000u, 3360u, 2500u};
+    static const uint32_t idle[7] = {3125u, 521u, 261u, 30u, 20u, 20u, 20u};
+    for (uint8_t c = 0; c < 7u; c++) {
+        CHECK(bus_baud_supported(bps[c]) && bus_baud_code(bps[c]) == c && bus_baud_bps(c) == bps[c]);
+        CHECK(bus_byte_ns(bps[c]) == ns[c] && bus_idle_us(bps[c]) == idle[c]);
+        CHECK(bus_frame_gap_us(bps[c]) == (c == 0u ? 5000u : 3000u));
+    }
+    CHECK(bus_baud_code(1234567u) == 0xffu && bus_baud_bps(7u) == 0u && bus_baud_bps(0xffu) == 0u && bus_byte_ns(1234567u) == 0u);
+    CHECK(bus_wire_us(640u, 9600u) == 666667u && bus_wire_us(640u, 1000000u) == 6400u && bus_wire_us(1u, 4000000u) == 3u);
+    CHECK(bus_wire_us(4123u, 9600u) == 4294794u && bus_wire_us(4124u, 9600u) == UINT32_MAX && bus_wire_us(5000u, 9600u) == UINT32_MAX);
+    CHECK(bus_wire_us(161280u, 1000000u) == 1612800u && bus_wire_us(429496u, 1000000u) == 4294960u && bus_wire_us(429497u, 1000000u) == UINT32_MAX);
+    CHECK(bus_rto_bits(40u, 9600u) == 1u && bus_rto_bits(40u, 57600u) == 3u && bus_rto_bits(40u, 115200u) == 5u);
+    CHECK(bus_rto_bits(40u, 1000000u) == 40u && bus_rto_bits(40u, 2000000u) == 80u && bus_rto_bits(40u, 3000000u) == 120u && bus_rto_bits(40u, 4000000u) == 160u);
+    CHECK(bus_rto_bits(0u, 1000000u) == 1u && bus_rto_bits(2000u, 4000000u) == 8000u);
+    puts("rate table: seven stock rates, codes both ways, byte/idle/frame-gap times, saturating wire time, receiver-timeout bits PASS");
 }
 
 static dxl_result group(uint8_t slot, uint8_t prev, uint32_t prior)
@@ -133,7 +154,7 @@ static void baud_machine(void)
 {
     bus_baud b; bus_baud_init(&b);
     CHECK(b.current == 1000000u && bus_baud_word(&b) == 1000000u && !bus_baud_switch_ready(&b));
-    CHECK(bus_baud_request(&b, 57600u) == 4u && bus_baud_request(&b, 4000000u) == 4u && b.state == BUS_BAUD_STABLE);
+    CHECK(bus_baud_request(&b, 1234567u) == 4u && bus_baud_request(&b, 19200u) == 4u && b.state == BUS_BAUD_STABLE);
     CHECK(bus_baud_request(&b, 1000000u) == 0u && b.state == BUS_BAUD_STABLE);          /* already there */
     CHECK(bus_baud_request(&b, 3000000u) == 0u && bus_baud_switch_ready(&b) && b.target == 3000000u);
     CHECK(bus_baud_request(&b, 2000000u) == 7u);                                         /* in progress */
@@ -191,10 +212,10 @@ static void device_block(void)
     memset(b, 0xff, 32);                                     /* erased flash */
     CHECK(bus_devcfg_resolve(b, 3u, &st) == 3u && st == BUS_DEVCFG_ABSENT);
     CHECK(bus_devcfg_resolve(NULL, 3u, &st) == 3u && st == BUS_DEVCFG_ABSENT);
-    /* start-up baud (byte 6): 0xFF/3 = 1M, 4 = 2M, 5 = 3M; anything else invalidates the block */
+    /* start-up baud (byte 6): 0xFF = 1M, else the stock code 0..6 (fast18; 3..5 before); anything else invalidates the block */
     CHECK(bus_devcfg_boot_baud(release) == 1000000u);
-    static const uint32_t expect[7] = {0, 0, 0, 1000000u, 2000000u, 3000000u, 0};
-    for (uint8_t code = 2u; code <= 6u; code++) {
+    static const uint32_t expect[9] = {9600u, 57600u, 115200u, 1000000u, 2000000u, 3000000u, 4000000u, 0, 0};
+    for (uint8_t code = 0u; code <= 8u; code++) {
         put_block(b, 7u, "j"); b[6] = code; uint16_t c = dxl_crc(b, 28u); b[28] = (uint8_t)c; b[29] = (uint8_t)(c >> 8);
         uint8_t id = bus_devcfg_resolve(b, 1u, &st);
         if (expect[code]) CHECK(id == 7u && st == BUS_DEVCFG_OVERRIDE && bus_devcfg_boot_baud(b) == expect[code]);
@@ -459,11 +480,37 @@ static void boot_window(void)
     CHECK(b.boot_state == BUS_BOOT_SWITCHED && b.current == 3000000u && bus_baud_word(&b) == 3000000u && !bus_baud_wants_frames(&b));
     bus_baud_frame(&b);
     CHECK(b.boot_state == BUS_BOOT_SWITCHED && b.current == 3000000u);
-    bus_baud_init(&b); bus_baud_boot(&b, 2000000u, 0u);      /* a 1M frame in the window: rescued, stays 1M */
+    bus_baud_rescue(&b);                                      /* after the switch a rescue does nothing */
+    CHECK(b.boot_state == BUS_BOOT_SWITCHED && b.current == 3000000u);
+    /* fast18: a plain CRC-valid frame no longer rescues (other servos' 1M traffic on a mixed bus); main.c rescues only on a
+     * PING to this ID or broadcast. 200 ms window (was 1.5 s). */
+    CHECK(BUS_RESCUE_US == 200000u);
+    bus_baud_init(&b); bus_baud_boot(&b, 57600u, 0u);
     bus_baud_frame(&b);
+    CHECK(b.boot_state == BUS_BOOT_WAITING && bus_baud_wants_frames(&b) && bus_baud_boot_due(&b, BUS_RESCUE_US));
+    bus_baud_rescue(&b);                                      /* a PING for us at 1M in the window: rescued, stays 1M */
     CHECK(b.boot_state == BUS_BOOT_RESCUED && !bus_baud_boot_due(&b, 50000000u) && b.current == 1000000u && !bus_baud_wants_frames(&b));
     CHECK(bus_baud_request(&b, 3000000u) == 0u && bus_baud_switch_ready(&b));   /* runtime 844 still works */
-    bus_baud_init(&b); bus_baud_boot(&b, 4000000u, 0u);      /* unsupported: nothing armed */
+    /* fast18 review P1-B1: an 844 accepted in the window ends it (the host has taken the rate, as fast17's 844 frame
+     * rescued); the start-up switch must not undo a rate the host has just confirmed. Saved 9600, 844 -> 3M at 50 ms. */
+    bus_baud_init(&b); bus_baud_boot(&b, 9600u, 0u);
+    CHECK(bus_baud_request(&b, 1234567u) == 4u && b.boot_state == BUS_BOOT_WAITING);   /* refused: window stays open */
+    CHECK(bus_baud_request(&b, 3000000u) == 0u && b.boot_state == BUS_BOOT_RESCUED);
+    bus_baud_switched(&b, true, 50000u); bus_baud_frame(&b);
+    CHECK(b.state == BUS_BAUD_STABLE && b.current == 3000000u && !bus_baud_boot_due(&b, 250000u) && !bus_baud_wants_frames(&b));
+    bus_baud_boot_done(&b, true);
+    CHECK(b.current == 3000000u && b.boot_state == BUS_BOOT_RESCUED);
+    bus_baud_init(&b); bus_baud_boot(&b, 9600u, 0u);          /* not confirmed: reverts to 1M and stays there */
+    CHECK(bus_baud_request(&b, 3000000u) == 0u); bus_baud_switched(&b, true, 50000u);
+    CHECK(bus_baud_revert_due(&b, 50000u + BUS_BAUD_CONFIRM_US)); bus_baud_reverted(&b, true, 50000u + BUS_BAUD_CONFIRM_US);
+    CHECK(b.current == 1000000u && b.state == BUS_BAUD_STABLE && !bus_baud_boot_due(&b, 50000000u));
+    bus_baud_init(&b); bus_baud_boot(&b, 9600u, 0u);          /* 844 = 1M (the rate it is at) also takes the window */
+    CHECK(bus_baud_request(&b, 1000000u) == 0u && b.boot_state == BUS_BOOT_RESCUED && !bus_baud_boot_due(&b, 50000000u));
+    bus_baud_init(&b); bus_baud_boot(&b, 4000000u, 0u);      /* fast18: 4M is a start-up rate too */
+    CHECK(b.boot_state == BUS_BOOT_WAITING && b.boot_target == 4000000u);
+    bus_baud_init(&b); bus_baud_boot(&b, 9600u, 0u);
+    CHECK(b.boot_state == BUS_BOOT_WAITING && b.boot_target == 9600u);
+    bus_baud_init(&b); bus_baud_boot(&b, 1234567u, 0u);      /* unsupported: nothing armed */
     CHECK(b.boot_state == BUS_BOOT_NONE);
     bus_baud_init(&b); bus_baud_boot(&b, 3000000u, 0xfffff000u);   /* wrap-safe */
     CHECK(!bus_baud_boot_due(&b, 0x10u) && bus_baud_boot_due(&b, 0xfffff000u + BUS_RESCUE_US));
@@ -1212,6 +1259,7 @@ static void new_instruction_cancels(void)
 int main(void)
 {
     timing_helpers();
+    rate_table();
     reply_scheduling();
     baud_machine();
     device_block();

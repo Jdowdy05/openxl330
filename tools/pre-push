@@ -1,0 +1,27 @@
+#!/bin/sh
+# Release gate pre-push hook: blocks a push whose commits or tree would publish private, personal, third-party,
+# secret or internal material. Install (per clone, not committed):
+#     cp tools/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push      # or: git config core.hooksPath tools
+# Private inputs (names/serials list, codec digests, fingerprints) stay outside the repository:
+#     export RELEASE_GATE_PRIVATE_DIR=/path/to/release-gate/private          (terms.tsv, fingerprints.txt)
+#     export RELEASE_GATE_CODEC_DIGESTS=/path/to/private/codec-digests.txt
+# Without them only the public detectors run (the hook says so). Set RELEASE_GATE_REQUIRE_PRIVATE=1 to refuse that.
+# Bypass (never for a public remote): git push --no-verify
+set -eu
+remote_name="$1"
+remote_url="$2"
+gate="${RELEASE_GATE:-tools/release_gate.py}"
+config="${RELEASE_GATE_CONFIG:-tools/release-gate.toml}"
+python="${RELEASE_GATE_PYTHON:-python3}"
+top="$(git rev-parse --show-toplevel)"
+case "$gate" in /*) ;; *) gate="$top/$gate" ;; esac
+case "$config" in /*) ;; *) config="$top/$config" ;; esac
+if [ ! -f "$gate" ] || [ ! -f "$config" ]; then
+    echo "release gate: $gate or $config is missing: refusing the push (set RELEASE_GATE / RELEASE_GATE_CONFIG)" >&2
+    exit 1
+fi
+set -- hook --config "$config" --repo "$top"
+if [ "${RELEASE_GATE_REQUIRE_PRIVATE:-0}" = "1" ]; then
+    set -- "$@" --require-private
+fi
+exec "$python" "$gate" "$@" "$remote_name" "$remote_url"

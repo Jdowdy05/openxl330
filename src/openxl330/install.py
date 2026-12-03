@@ -82,8 +82,12 @@ from .errors import (BusUncertain, Error, InstallError, InvalidArgument, NoReply
 from .images import DEFAULT_RELEASE, PROGRAM_BASE, Release
 from .registers import (BAUD, BUSDIAG, DEVBLOCK, FW231_MARKER, LOADER_DIGEST, MARKER, RELEASE_ID, SET_ID,
                         SET_ID_QUIET_S, SET_ID_REPLY_S, STATUS, TORQUE_ENABLE, decode_busdiag, decode_id_log, decode_release_id,
-                        decode_status, encode_set_id, parse_devcfg)
+                        decode_status, encode_set_id, parse_devcfg, BAUD_RATES, SETTINGS_READ, decode_baud_settings,
+                        rate_text)
+from .servo import save_rate
 from .wire import APP_BAUD, LOADER_BAUD, Loader, WireLog
+
+SAVED_RATE_REVERT_S = 2.2                           # an unconfirmed switch reverts to the old rate after 2 s
 
 # ---------------------------------------------------------------- policy tables (one place; releases extend them)
 SUPPORTED_MODEL = models.M288.number               # XL330-M288: the only model a stock bystander may be
@@ -100,8 +104,10 @@ BYSTANDER_STRICT = 65                               # EEPROM 0..63 and torque en
 PROVEN_BYSTANDERS = {(1200, 53)}
 LOADER_DIGEST_TIMEOUT = 0.25                        # read 1136: fast13+ caches the CRC at boot; fast12
                                                     # computes it on request (~12.7 ms measured)
-CENSUS_BAUDS = (LOADER_BAUD, APP_BAUD, 2_000_000, 3_000_000)   # censused before F9
-BYSTANDER_CENSUS_BAUDS = CENSUS_BAUDS + (115_200,)               # flash-all (experimental): also 115200
+# Censused before F9: the seven FW231 rates (release 18 runs at, and can start at, all seven; they are also the stock
+# rates below 4.5M). A rate the adapter refuses is skipped and recorded.
+CENSUS_BAUDS = (LOADER_BAUD, APP_BAUD, 2_000_000, 3_000_000, 4_000_000, 115_200, 9600)
+BYSTANDER_CENSUS_BAUDS = CENSUS_BAUDS                              # flash-all (experimental): the same
 STOCK_BAUDS = (9600, 57_600, 115_200, 1_000_000, 2_000_000, 3_000_000, 4_000_000, 4_500_000)
 # Stock EEPROM bytes FW231 reports differently on purpose: 6 firmware version, 8 live baud index (1 Mbaud = 3). Byte 7
 # (the ID) must match: the image keeps the stock NV journal ID.
@@ -209,9 +215,9 @@ def _check_bool(value, what):
         raise InvalidArgument(f'{what} must be True or False, got {value!r} (nothing was sent)')
 
 
-def _check_progress(callback):
+def _check_progress(callback, what='on_progress'):
     if callback is not None and not callable(callback):
-        raise InvalidArgument('on_progress must be a callable or None (nothing was sent)')
+        raise InvalidArgument(f'{what} must be a callable or None (nothing was sent)')
 
 
 def _path(value, what):
@@ -281,7 +287,7 @@ class _Records:
 class _Run:
     """One run's evidence: receipt.json (rewritten after every step) and the wire log, written as it happens."""
 
-    def __init__(self, records, name, servo_id, recovering=False):
+    def __init__(self, records, name, servo_id, recovering=False, on_phase=None):
         self.records = records
         base = records.root / '_runs'
         base.mkdir(parents=True, exist_ok=True)
@@ -298,7 +304,9 @@ class _Run:
         self.wire_log = WireLog(self.dir / 'wire.jsonl')
         self.receipt = dict(schema=SCHEMA, started_utc=stamp, run=name, run_dir=records.relative(self.dir), steps=[],
                             warnings=[])
-        self.at, self.servo_id, self.servo_dir = 'precheck', servo_id, None
+        self.on_phase, self._at = on_phase, None
+        self.servo_id, self.servo_dir = servo_id, None
+        self.at = 'precheck'
         self.recovering = recovering              # recover(): the servo is in the loader from the start
         self.loader_fresh = False                 # recover(loader_fresh=True): the attach starts with the prompt
         self.save()
@@ -306,6 +314,28 @@ class _Run:
     @property
     def path(self):
         return self.dir / 'receipt.json'
+
+    @property
+    def at(self):
+        """The phase the run is in (failures name it as their step). Entering a new one calls on_phase."""
+        return self._at
+
+    @at.setter
+    def at(self, phase):
+        changed, self._at = phase != self._at, phase
+        if changed:
+            self.phase(phase)
+
+    def phase(self, name):
+        """on_phase(servo_id, name). Its exceptions are kept as receipt warnings and never stop the run: a GUI that
+        fails mid-install must not leave the servo in the loader."""
+        if self.on_phase is None:
+            return
+        try:
+            self.on_phase(self.servo_id, name)
+        except Exception as e:
+            self.receipt['warnings'].append(f'on_phase({self.servo_id}, {name!r}) raised {type(e).__name__}: {e}; '
+                                            f'the run went on')
 
     def log(self, event):
         self.wire_log(event)
@@ -333,10 +363,10 @@ class _Run:
                                    separators=(',', ':')) + '\n')
 
 
-def _start(records, name, servo_id, recovering=False):
+def _start(records, name, servo_id, recovering=False, on_phase=None):
     root = _Records(_path(records, 'records') if records is not None else records_root())
     try:
-        return _Run(root, name, servo_id, recovering)
+        return _Run(root, name, servo_id, recovering, on_phase)
     except OSError as e:
         raise InstallError(f'cannot write the install records under {root.root} ({e}). Nothing was sent: fix the '
                            f'folder or its permissions, or pass another records folder', step='records') from e
@@ -438,6 +468,7 @@ def _execute(wire, run, work):
             raise
         raise out from e
     _close(wire, run, previous, quiet=False)
+    run.phase('done')
     return result
 
 
@@ -601,17 +632,20 @@ def _bus_clean(wire):
 
 
 def _census_bauds(wire, bauds, restore):
-    """Broadcast-ping census at each baud: {baud: scan}. Only pings are sent, so no servo changes its baud; the host
-    goes back to `restore` afterwards, also when a scan fails (unless the Wire latched)."""
-    out = {}
+    """Ping census at each baud (Wire.census: a broadcast ping, unicast where 9600 slots overlap): ({baud: scan},
+    [bauds the adapter refused, skipped]). Only pings are sent, so no servo changes its baud; the host goes back to
+    `restore` afterwards, also when a scan fails (unless the Wire latched)."""
+    out, skipped = {}, []
     try:
         for baud in bauds:
-            wire.set_baud(baud)
-            out[baud] = wire.scan(252)
+            if not wire.try_baud(baud):
+                skipped.append(baud)
+                continue
+            out[baud] = wire.census(252)
     finally:
         if not wire.uncertain:
             wire.set_baud(restore)
-    return out
+    return out, skipped
 
 
 def _refuse_error_replies(found, baud, step):
@@ -803,32 +837,39 @@ def _require_off(servo_id, enabled, step):
 # ---------------------------------------------------------------- public: first install from stock
 def from_stock(wire, *, stock_id: int = 1, stock_baud: int = 57_600, release: str | Release | None = None,
                allow_untested: bool = False, records: Path | None = None, on_progress=None,
-               allow_beta: bool = False, variant: str | None = None) -> dict:
+               allow_beta: bool = False, variant: str | None = None, on_phase=None) -> dict:
     """First install on a factory servo still running ROBOTIS firmware, at `stock_id` / `stock_baud`. Returns the
     receipt.
 
     The servo keeps its stock ID: afterwards it answers at `stock_id`, at 1 Mbaud. Set that ID in ROBOTIS Dynamixel
-    Wizard first (each servo its own); the bus is censused at 57600, 1M, 2M and 3M before F9, and an ID another servo
-    already uses there is refused. At its baud the servo must be the only one that is not FW231, and nothing else may
-    answer at 57600 (the loader session runs there); FW231 servos may stay on the bus. The servo must be an XL330-M288
+    Wizard first (each servo its own); the bus is censused at CENSUS_BAUDS (57600, 1M, 2M, 3M, 4M, 115200 and 9600)
+    before F9, and an ID another servo already uses there is refused. At its baud the servo must be the only one that
+    is not FW231, and nothing else may answer at 57600 (the loader session runs there); FW231 servos may stay on the
+    bus. The servo must be an XL330-M288
     (model 1200) with a proven stock firmware (PROVEN_STOCK, else UntestedServo unless allow_untested=True, which the
     receipt records), or, with allow_beta=True, a beta model (the XL330-M077, openxl330.models; its stock firmware
     counts as untested; recorded); anything else is UnsupportedServo before F9. The image: `release` when given (it must
     be built for the servo's model), else the bundled one for the servo's model and `variant` ('performance', the
     default, or 'logging': images.release_for). Its stock EEPROM is read before and compared after (FW231 reports
     the same NV journal bytes). Stock firmware cannot read flash, so its loader digest and calibration become the
-    first records after the launch. on_progress(done_bytes, total_bytes) after every upload packet."""
+    first records after the launch. on_progress(done_bytes, total_bytes) after every upload packet. on_phase(servo_id,
+    phase) as the run enters each phase, in order: 'precheck', 'census', 'identify', 'census_other_bauds',
+    ('bystanders'), 'identify', 'enter_loader', 'upload', 'launch', 'verify', 'records', 'nv_journal', and 'done'
+    once the run succeeded (update, recover and set_id report their own phases the same way; a phase can come twice).
+    A failure raises as usual after the phase it happened in. An exception from on_phase is kept in the receipt's
+    warnings and the run goes on: it cannot stop an install."""
     _check_id(stock_id, 'stock_id')
     _check_bool(allow_untested, 'allow_untested')
     _check_bool(allow_beta, 'allow_beta')
     _check_variant(variant, release)
     _check_progress(on_progress)
+    _check_progress(on_phase, 'on_phase')
     if type(stock_baud) is not int or stock_baud not in STOCK_BAUDS:
         raise InvalidArgument(f'stock_baud {stock_baud!r}: use one of {", ".join(map(str, STOCK_BAUDS))} '
                               f'(nothing was sent)')
     return _install_stock(wire, stock_id=stock_id, stock_baud=stock_baud, release=release,
                           allow_untested=allow_untested, records=records, on_progress=on_progress, allow_beta=allow_beta,
-                          variant=variant)
+                          variant=variant, on_phase=on_phase)
 
 
 def _bundle_or_given(release):
@@ -858,7 +899,7 @@ def _choose(release, model, variant, what, allow_beta):
 
 
 def _install_stock(wire, *, stock_id, stock_baud, release, allow_untested, records, on_progress, bystanders=False,
-                   allow_beta=False, variant=None):
+                   allow_beta=False, variant=None, on_phase=None):
     """from_stock(); bystanders=True is the experimental flash-all's rule (openxl330.experimental): other stock
     XL330-M288 servos with their own IDs may stay on the bus, at the target's baud and at 57600 too (at 57600 only a
     version in PROVEN_BYSTANDERS, unless allow_untested). The census also covers 115200. Each stock bystander's control
@@ -866,7 +907,7 @@ def _install_stock(wire, *, stock_id, stock_baud, release, allow_untested, recor
     (receipt['bystanders']); other RAM differences are warnings."""
     release = _bundle_or_given(release)
     _bus_clean(wire)
-    run = _start(records, f'first-install-id{stock_id}', stock_id)
+    run = _start(records, f'first-install-id{stock_id}', stock_id, on_phase=on_phase)
     if bystanders:
         run.receipt['experimental_bystanders'] = True
     return _execute(wire, run, lambda: _from_stock(wire, run, release, None, stock_id, stock_baud, allow_untested,
@@ -980,8 +1021,8 @@ def _from_stock(wire, run, release, pack, stock_id, stock_baud, allow_untested, 
     untested = _stock_policy(stock_id, ident, allow_untested, allow_beta, release)
     run.receipt['untested'] = untested
     run.at = 'census_other_bauds'
-    censuses = _census_bauds(wire, [b for b in census_bauds if b != stock_baud], stock_baud)
-    run.step('census_other_bauds', censuses=censuses)
+    censuses, skipped = _census_bauds(wire, [b for b in census_bauds if b != stock_baud], stock_baud)
+    run.step('census_other_bauds', censuses=censuses, skipped_bauds=skipped)
     taken = _judge_other_bauds(censuses, stock_ok=bystanders, allow_untested=allow_untested)
     if stock_id in taken:
         raise InstallError(f'ID {stock_id} is already used by another servo on this bus (at '
@@ -1036,35 +1077,116 @@ def _from_stock(wire, run, release, pack, stock_id, stock_baud, allow_untested, 
 
 # ---------------------------------------------------------------- public: update a servo already on FW231
 def update(wire, *, servo_id: int, release: str | Release | None = None, allow_id_change: bool = False,
-           records: Path | None = None, on_progress=None, allow_beta: bool = False, variant: str | None = None) -> dict:
+           records: Path | None = None, on_progress=None, allow_beta: bool = False, variant: str | None = None,
+           on_phase=None) -> dict:
     """(Re)install the bundled image on a servo already running FW231, on a shared bus at 1 Mbaud. Returns the receipt.
 
     The servo keeps its ID. Its device block becomes the image's default one: a label or start-up baud an earlier
     tool wrote there is dropped (the receipt keeps what it said as device_block_before). A servo whose ID came from
     such a block, not from its stock NV journal, would answer at its NV ID afterwards: refused unless
     allow_id_change=True (recorded in the receipt, with previous_id; the NV ID must be free, and the verification and
-    any recovery command then use it). Every other servo on the bus
+    any recovery command then use it). A saved start-up rate (release 18+, Servo.save_baud) is cleared before F9 (the
+    settings log survives an install, and the new image must come up at 1 Mbaud) and saved again once the install is
+    verified; an image without the settings log (the logging images, older releases) keeps none, which the receipt's
+    warnings say (receipt['saved_baud'] = dict(before, after)). Every other servo on the bus
     stays in its application; FW231 bystanders hear the 57600 loader traffic as line noise and count it. Before F9 the
-    bus is also censused at 57600 (nothing may answer there) and at 2M and 3M (an ID found there is taken). The
+    bus is also censused at 57600 (nothing may answer there) and at the other FW231 rates (an ID found there is taken;
+    a rate the adapter cannot run is skipped, and a saved rate there is refused). The
     loader's CRC-32 and the calibration are read before F9 and must be unchanged after. A servo of a beta model (the
     XL330-M077) is updated only with allow_beta=True and only to an image built for its model. The image: `release`
     when given, else the bundled one for the servo's model and `variant`, which defaults to the variant it runs now
-    (performance or logging)."""
+    (performance or logging). on_progress and on_phase as in from_stock."""
     _check_id(servo_id, 'servo_id')
     _check_bool(allow_id_change, 'allow_id_change')
     _check_bool(allow_beta, 'allow_beta')
     _check_variant(variant, release)
     _check_progress(on_progress)
+    _check_progress(on_phase, 'on_phase')
     release = _bundle_or_given(release)
     _bus_clean(wire)
     if wire.port.baudrate != APP_BAUD:
-        raise InstallError(f'the host is at {wire.port.baudrate} baud: update needs the bus at 1 Mbaud (switch every '
-                           f'servo back to 1 Mbaud, or power-cycle them and connect within 1.5 s). Nothing was sent',
+        raise InstallError(f'the host is at {wire.port.baudrate} baud: update needs the bus at 1 Mbaud. Switch the '
+                           f'servos back first: `openxl330 set-baud --port {_port_name(wire)} --baud '
+                           f'{wire.port.baudrate} --to 1000000` (a saved start-up rate is kept). Nothing was sent',
                            step='precheck')
-    run = _start(records, f'update-id{servo_id}', servo_id)
+    run = _start(records, f'update-id{servo_id}', servo_id, on_phase=on_phase)
     run.receipt.update(allow_id_change=allow_id_change, allow_beta=allow_beta)
     return _execute(wire, run, lambda: _update(wire, run, release, None, servo_id, allow_id_change, on_progress,
                                                allow_beta, variant))
+
+
+def _saved_rate(wire, servo_id, abi):
+    """The saved start-up rate (read 1148, ABI 6+ performance images), or None (none saved, or no settings log)."""
+    if abi < 6:
+        return None
+    try:
+        return decode_baud_settings(wire.read(servo_id, *SETTINGS_READ))['saved']
+    except Rejected:
+        return None                                  # a logging image: no settings log
+
+
+def _clear_saved_rate(wire, run, servo_id, saved, release, keep_rate):
+    """Before F9: clear the saved rate (write 1148 0xFF), so the new image starts at 1 Mbaud without a 200 ms window
+    the verification would race. Refused (nothing installed) when the servo does not clear it."""
+    run.at = 'clear_saved_baud'
+    try:
+        save_rate(wire, servo_id, None)
+    except Error as e:
+        if wire.uncertain:
+            raise
+        raise InstallError(f'ID {servo_id} has {rate_text(saved)} saved as its start-up rate and did not clear it '
+                           f'before the install ({e}); the settings log survives an install, so the new image would '
+                           f'start at that rate. Nothing was installed', step='clear_saved_baud') from e
+    run.step('saved_baud_cleared', saved=saved)
+    if not keep_rate:
+        run.receipt['warnings'].append(
+            f'ID {servo_id} had {rate_text(saved)} saved as its start-up rate; {release.name} has no settings log, so '
+            f'the saved rate was cleared and the servo starts at 1 Mbaud')
+
+
+def _resave_rate(wire, run, servo_id, bps):
+    """After the verification: save `bps` again. Write 1148 saves the rate the servo runs at, so: 844 to it, confirm
+    with a ping, save and read back, 844 back to 1 Mbaud, confirm. Returns bps when it is saved, else None; either
+    failure adds a receipt warning (the install itself is verified). When the save worked but the switch back to
+    1 Mbaud went unanswered, the servo keeps bps after its 2 s revert, and the warning says so."""
+    run.at = 'restore_saved_baud'
+    failure, saved = None, False
+    try:
+        wire.write(servo_id, BAUD, struct.pack('<I', bps))
+        wire.set_baud(bps)
+        wire.ping(servo_id)                          # confirms the switch
+        try:
+            save_rate(wire, servo_id, bps)
+            saved = True
+        except (NoReply, Rejected, Error) as e:
+            if wire.uncertain:
+                raise
+            failure = e
+        wire.write(servo_id, BAUD, struct.pack('<I', APP_BAUD))
+        wire.set_baud(APP_BAUD)
+        wire.ping(servo_id)
+    except (NoReply, Rejected) as e:
+        if wire.uncertain:
+            raise
+        failure = failure or e
+        wire.set_baud(APP_BAUD)
+        wire.sleep(SAVED_RATE_REVERT_S)
+    if failure is None:
+        run.step('saved_baud_restored', saved=bps)
+        return bps
+    if saved:
+        run.receipt['warnings'].append(
+            f'ID {servo_id}: its start-up rate {rate_text(bps)} was saved again after the install, but the switch '
+            f'back to 1 Mbaud went unanswered ({failure}), so it may still run at {rate_text(bps)}. Find it with '
+            f'`openxl330 scan --port {_port_name(wire)} --all-bauds`')
+        run.step('saved_baud_restored_not_switched_back', saved=bps, why=str(failure))
+        return bps
+    run.receipt['warnings'].append(
+        f'ID {servo_id}: its saved start-up rate {rate_text(bps)} could not be saved again after the install '
+        f'({failure}), so it starts at 1 Mbaud. Save it again: `openxl330 set-baud --port {_port_name(wire)} --to '
+        f'{bps} --save` (every servo on the bus moves), or move this servo alone in Python (Servo.save_baud)')
+    run.step('saved_baud_not_restored', saved=bps, why=str(failure))
+    return None
 
 
 def _running_variant(wire, servo_id):
@@ -1113,7 +1235,10 @@ def _update(wire, run, release, pack, servo_id, allow_id_change, on_progress, al
     log = _id_log(wire, servo_id) if diag['abi'] >= 5 else None     # 1144 exists from ABI 5 (fast17) only
     logged = log is not None and log['source'] == 'log'
     keep_logged = logged and release.set_id          # its manifest: the image has the ID log
-    run.step('device_block', on_servo=before, nv_id=nv_id, id_log=log)
+    saved = _saved_rate(wire, servo_id, diag['abi'])
+    keep_rate = saved is not None and release.save_baud
+    run.receipt['saved_baud'] = dict(before=saved, after=None)
+    run.step('device_block', on_servo=before, nv_id=nv_id, id_log=log, saved_baud=saved)
     if logged and not keep_logged and not allow_id_change:
         raise InstallError(f'ID {servo_id} has that ID from set-id (its ID log), but {release.name} has no ID log '
                            f'(release 17 and later have one), so after this update the servo would answer at its '
@@ -1135,8 +1260,13 @@ def _update(wire, run, release, pack, servo_id, allow_id_change, on_progress, al
         if not keep_logged:
             run.receipt.update(previous_id=servo_id)
     run.at = 'census_other_bauds'
-    censuses = _census_bauds(wire, [b for b in CENSUS_BAUDS if b != APP_BAUD], APP_BAUD)
-    run.step('census_other_bauds', censuses=censuses)
+    censuses, skipped = _census_bauds(wire, [b for b in CENSUS_BAUDS if b != APP_BAUD], APP_BAUD)
+    run.step('census_other_bauds', censuses=censuses, skipped_bauds=skipped)
+    if keep_rate and saved in skipped:
+        raise InstallError(f'ID {servo_id} has {rate_text(saved)} saved as its start-up rate, which this adapter cannot '
+                           f'run, so the update could not save it again: update from an adapter that runs '
+                           f'{rate_text(saved)}, or clear the saved rate first (Servo.clear_saved_baud). Nothing was '
+                           f'installed', step='census_other_bauds')
     taken = _judge_other_bauds(censuses)
     if target != servo_id and target in others:
         taken.setdefault(target, []).insert(0, APP_BAUD)
@@ -1162,6 +1292,8 @@ def _update(wire, run, release, pack, servo_id, allow_id_change, on_progress, al
     warnings = _loader_history(run, loader_before)
     run.step('backed_up', status=_status_brief(status), nvm_sha256=_sha256(nvm_before),
              kept=dict(kept, **{'loader.crc32': 'appended'}), warnings=warnings, **_loader_report(loader_before, how))
+    if saved is not None:
+        _clear_saved_rate(wire, run, servo_id, saved, release, keep_rate)
     run.receipt.update(servo_id=target, **_program_fields(release, pack))
     run.at = 'enter_loader'
     _upload(wire, run, lambda: wire.enter_loader(servo_id), pack, on_progress)
@@ -1174,6 +1306,8 @@ def _update(wire, run, release, pack, servo_id, allow_id_change, on_progress, al
     if keep_logged and target != servo_id:
         target = _reapply_id(wire, run, target, servo_id)
     _verified(wire, run, target, release, seen)
+    if keep_rate:
+        run.receipt['saved_baud']['after'] = _resave_rate(wire, run, target, saved)
     run.at = 'census_after'
     after = wire.scan(252)
     run.step('census_after', census=after)
@@ -1309,7 +1443,7 @@ def finished_set_id(wire, *, servo_id: int, new_id: int, records: Path | None = 
     return None
 
 
-def set_id(wire, *, servo_id: int, new_id: int, records: Path | None = None) -> dict:
+def set_id(wire, *, servo_id: int, new_id: int, records: Path | None = None, on_phase=None) -> dict:
     """Change the ID of a servo running openxl330 release 17 or later, over the bus (register 1144), and return the
     receipt. The servo stores the new ID in its ID log (in the program flash, never the loader or its NV journal) and
     answers at it from then on, after power cycles too. A reinstall may erase the log: update() puts the ID back.
@@ -1320,14 +1454,16 @@ def set_id(wire, *, servo_id: int, new_id: int, records: Path | None = None) -> 
     unless `records`): the calibration page is read for the servo's records folder, 1144 is written (the receipt's
     write_sent is set first), and the result is proven: the servo answers at new_id with it logged and no longer at
     the old ID. A lost reply raises InstallError naming both IDs and the scan command. The receipt has servo_id (the
-    new ID), previous_id, id_log_before and id_log_after; the servo's history.jsonl gets a line with the new ID."""
+    new ID), previous_id, id_log_before and id_log_after; the servo's history.jsonl gets a line with the new ID.
+    on_phase as in from_stock."""
     _check_id(servo_id, 'servo_id')
     _check_id(new_id, 'new_id')
+    _check_progress(on_phase, 'on_phase')
     if new_id == servo_id:
         raise InvalidArgument(f'new_id {new_id}: ID {servo_id} already has that ID (nothing was sent)')
     _bus_clean(wire)
     before = _set_id_preflight(wire, servo_id, new_id)
-    run = _start(records, f'set-id-id{servo_id}', servo_id)
+    run = _start(records, f'set-id-id{servo_id}', servo_id, on_phase=on_phase)
     run.receipt.update(servo_id=servo_id, new_id=new_id, baud=wire.port.baudrate, write_sent=False,
                        release_id=before['release_id'], id_log_before=before['log'])
     return _execute(wire, run, lambda: _set_id(wire, run, servo_id, new_id))
@@ -1354,6 +1490,9 @@ def _set_id_preflight(wire, servo_id, new_id):
         raise NotSupported(f'ID {servo_id} runs {what}, which cannot change its ID over the bus (the release 17 '
                            f'performance images can): update it with `{update_command(wire, servo_id)}`. Nothing '
                            f'was sent')
+    if log.get('log_writable') is False:
+        raise Refused(f'ID {servo_id} reports its settings-log page write-protected (option-byte WRP area '
+                      f'{" and ".join(log["wrp_areas"])}), so it cannot store a new ID. Nothing was sent')
     if decode_status(wire.read(servo_id, *STATUS))['enabled']:
         raise Refused(f'ID {servo_id} is enabled, and its ID changes only while it is OFF: call disable() first. '
                       f'Nothing was sent')
@@ -1368,20 +1507,22 @@ def _set_id_preflight(wire, servo_id, new_id):
                       f'{other["firmware"]}): choose a free ID, or move that servo first. Nothing was sent')
     elsewhere = _answers_at_other_bauds(wire, new_id)
     if elsewhere:
-        where = ' and '.join(f'{b // 1_000_000} Mbaud' for b in elsewhere)
-        raise Refused(f'ID {new_id} is already used by another servo at {where}: openxl330 servos start at 1 Mbaud '
-                      f'after a power cycle, so the two would then share ID {new_id}. Choose a free ID, or move that '
-                      f'servo first. Nothing was written')
+        where = ' and '.join(rate_text(b) for b in elsewhere)
+        raise Refused(f'ID {new_id} is already used by another servo at {where}: after a power cycle a servo can come '
+                      f'back at another rate (1 Mbaud, its device block\'s or a saved start-up rate), so the two would '
+                      f'then share ID {new_id}. Choose a free ID, or move that servo first. Nothing was written')
     return dict(release_id=dict(rid, source_id=f'{rid["source_id"]:08x}'), log=log)
 
 
 def _answers_at_other_bauds(wire, servo_id):
-    """The application bauds (1, 2, 3 Mbaud) other than the host's where `servo_id` answers a unicast ping. The host
-    goes back to its baud afterwards (unless the Wire latched)."""
+    """The rates (the seven FW231 rates, which include the stock ones) other than the host's where `servo_id` answers a
+    unicast ping; a rate the adapter refuses is skipped. The host goes back to its baud afterwards (unless the Wire
+    latched)."""
     here, found = wire.port.baudrate, []
     try:
-        for baud in (b for b in (APP_BAUD, 2_000_000, 3_000_000) if b != here):
-            wire.set_baud(baud)
+        for baud in (b for b in BAUD_RATES if b != here):
+            if not wire.try_baud(baud):                   # the adapter refuses this rate: nothing was sent there
+                continue
             try:
                 wire.ping(servo_id)
                 found.append(baud)
@@ -1447,7 +1588,7 @@ def _failed_run(servo_id, receipt, root):
 
 
 def recover(wire, *, servo_id: int, receipt: Path | None = None, release: str | Release | None = None,
-            records: Path | None = None, loader_fresh: bool = False, on_progress=None) -> dict:
+            records: Path | None = None, loader_fresh: bool = False, on_progress=None, on_phase=None) -> dict:
     """Finish an install on the one servo left in the retained loader (failed FA check, interrupted upload, a servo
     that came up in the loader). Exactly one servo may be in the loader. Returns the receipt.
 
@@ -1465,10 +1606,11 @@ def recover(wire, *, servo_id: int, receipt: Path | None = None, release: str | 
     unverified. When nothing answers the loader, the advice says what to run instead (`--loader-fresh` if the servo was
     power-cycled since the failed install, else a scan at every baud). on_progress(done_bytes, total_bytes) after every
     upload packet. The image: `release` when given, else the failed run's release when it is bundled, else the
-    default (fw231-comp2-fast17)."""
+    default (fw231-comp2-fast18). on_phase as in from_stock."""
     _check_id(servo_id, 'servo_id')
     _check_bool(loader_fresh, 'loader_fresh')
     _check_progress(on_progress)
+    _check_progress(on_phase, 'on_phase')
     root = _path(records, 'records') if records is not None else records_root()
     failed, failed_receipt = _failed_run(servo_id, receipt, root)
     if release is None:
@@ -1476,7 +1618,7 @@ def recover(wire, *, servo_id: int, receipt: Path | None = None, release: str | 
         release = named if named in images.RELEASES else DEFAULT_RELEASE
     release = _release(release)
     pack = release.packaged()
-    run = _start(records, f'recover-id{servo_id}', servo_id, recovering=True)
+    run = _start(records, f'recover-id{servo_id}', servo_id, recovering=True, on_phase=on_phase)
     run.loader_fresh = loader_fresh
     fingerprint = (failed_receipt.get('expected_fingerprint', failed_receipt.get('fingerprint'))
                    if failed_receipt else None)

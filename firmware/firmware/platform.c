@@ -28,6 +28,7 @@ uint32_t platform_time_advance(platform_time_state *state, uint32_t counter)
 #include "bridge.h"
 #include "hw_io.h"
 #include "app.h"
+#include "bus.h"   /* fast18: bus_baud_supported (the stock rate list) */
 
 #define RCC ((uintptr_t)0x40021000u)
 #define GPIOA ((uintptr_t)0x50000000u)
@@ -86,7 +87,8 @@ uint32_t platform_time_advance(platform_time_state *state, uint32_t counter)
 #define UART_TXFTIE (1u << 23)
 #define UART_TXFTCFG_MASK (7u << 29)
 #define UART_TXFT_HALF (2u << 29)
-#define UART_TX_TIMEOUT_US 200000u
+#define UART_TX_TIMEOUT_US 200000u   /* per 200 ms of reply wire time (fast18: scaled, 9600) */
+static uint32_t uart_byte_us = 10u;   /* fast18: the live rate's byte time (platform_uart_set_baud) */
 #define WAIT_POLLS 1000000u
 
 static platform_time_state clock_state;
@@ -589,10 +591,10 @@ static bool wait_stage(uint32_t stage, uintptr_t address, uint32_t mask, uint32_
     return false;
 }
 
-static bool uart_wait(uint32_t mask, uint32_t expected, uint32_t start)
+static bool uart_wait(uint32_t mask, uint32_t expected, uint32_t start, uint32_t limit_us)
 {
     for (uint32_t polls = 0u; polls < WAIT_POLLS; ++polls) {
-        if ((uint32_t)(hw_micros() - start) >= UART_TX_TIMEOUT_US) return false;
+        if ((uint32_t)(hw_micros() - start) >= limit_us) return false;
         if ((hw_read32(UART + 0x1cu) & mask) == expected) return true;
         platform_watchdog_reload();
         hw_relax();
@@ -600,17 +602,33 @@ static bool uart_wait(uint32_t mask, uint32_t expected, uint32_t start)
     return false;
 }
 
+/* Latch low before switching the pin to push-pull output mode. */
+static __attribute__((noinline)) void gpio_output_low(uintptr_t port, unsigned pin, unsigned speed)
+{
+    const uint32_t bit = 1u << pin, shift = 2u * pin, field = 3u << shift;
+    hw_write32(port + 0x28u, bit);
+    modify(port + 4u, bit, 0u);
+    modify(port + 8u, field, speed << shift);
+    modify(port + 12u, field, 0u);
+    modify(port, field, 1u << shift);
+}
+
 bool platform_init(void)
 {
+    const uintptr_t rcc_base = boot_peripheral_base(RCC);
+    const uintptr_t gpioa_base = boot_peripheral_base(GPIOA);
+    const uintptr_t uart_base = boot_peripheral_base(UART);
+    const uintptr_t syst_base = boot_peripheral_base(SYST);
+
     clock_initialized = false;
     irq_outer_active = false;
     irq_outer_counter = irq_max_cycles = 0u;
-    debug_words[2] = hw_read32(RCC + 0x60u); /* capture reset cause before changes */
+    debug_words[2] = hw_read32(rcc_base + 0x60u); /* capture reset cause before changes */
     platform_debug_mark(PLATFORM_STAGE_INIT_ENTRY, 0u);
     /* This application owns all external vectors. Discard inherited enabled
      * and pending sources before clock handoff; this fixes the IRQ contract,
      * without asserting it caused any observed startup reset. */
-    hw_write32(SYST, 0u);
+    hw_write32(syst_base, 0u);
     hw_write32((uintptr_t)0xe000e180u, 0xffffffffu); /* NVIC ICER, all32 IRQs */
     hw_write32((uintptr_t)0xe000e280u, 0xffffffffu); /* NVIC ICPR */
     hw_write32((uintptr_t)0xe000ed04u, (1u << 25) | (1u << 27)); /* SysTick/PendSV pending clear */
@@ -618,16 +636,16 @@ bool platform_init(void)
     /* Startup-only clock transition: RM0454 sections 3.3.4/4.1.4/5.2.3.
      * Every readiness/readback wait is bounded; caller retains output-off
      * and loader recovery on failure. HSI16 stays on for PLL and USART1. */
-    modify(RCC, 0u, 1u << 8);
-    if (!wait_stage(PLATFORM_STAGE_HSI_READY, RCC, 1u << 10, 1u << 10)) return false;
-    modify(RCC + 8u, 7u, 0u);
-    if (!wait_stage(PLATFORM_STAGE_HSI_SWITCH, RCC + 8u, 7u << 3, 0u)) return false;
-    modify(RCC, 7u << 11, 0u);
-    modify(RCC + 8u, (15u << 8) | (7u << 12), 0u);
-    modify(RCC, 1u << 24, 0u);
-    if (!wait_stage(PLATFORM_STAGE_PLL_STOP, RCC, 1u << 25, 0u)) return false;
-    modify(RCC + 0x3cu, 0u, 1u << 28); /* PWR clock; preserve backup access. */
-    (void)hw_read32(RCC + 0x3cu);
+    modify(rcc_base, 0u, 1u << 8);
+    if (!wait_stage(PLATFORM_STAGE_HSI_READY, rcc_base, 1u << 10, 1u << 10)) return false;
+    modify(rcc_base + 8u, 7u, 0u);
+    if (!wait_stage(PLATFORM_STAGE_HSI_SWITCH, rcc_base + 8u, 7u << 3, 0u)) return false;
+    modify(rcc_base, 7u << 11, 0u);
+    modify(rcc_base + 8u, (15u << 8) | (7u << 12), 0u);
+    modify(rcc_base, 1u << 24, 0u);
+    if (!wait_stage(PLATFORM_STAGE_PLL_STOP, rcc_base, 1u << 25, 0u)) return false;
+    modify(rcc_base + 0x3cu, 0u, 1u << 28); /* PWR clock; preserve backup access. */
+    (void)hw_read32(rcc_base + 0x3cu);
     modify(PWR, (3u << 9) | (1u << 14), 1u << 9); /* range1, normal run */
     if (!wait_stage(PLATFORM_STAGE_VOLTAGE_READY, PWR + 0x14u, (1u << 10) | (1u << 9), 0u)) return false; /* VOSF/REGLPF */
     modify(FLASH_REG, 7u, 2u); /* 2 wait states BEFORE increasing HCLK. */
@@ -644,45 +662,37 @@ bool platform_init(void)
     /* HSI16 / M1 * N8 / R2 = 64MHz; only PLLR output enabled.
      * STM32G030 PLLR encodes divisor-1, unlike several other STM32 lines. */
     platform_debug_mark(PLATFORM_STAGE_PLL_CONFIG, 0x30000802u);
-    hw_write32(RCC + 0x0cu, 0x30000802u);
-    if ((hw_read32(RCC + 0x0cu) & 0xf0007f73u) != 0x30000802u) {
-        platform_debug_mark(PLATFORM_STAGE_PLL_CONFIG, hw_read32(RCC + 0x0cu));
+    hw_write32(rcc_base + 0x0cu, 0x30000802u);
+    if ((hw_read32(rcc_base + 0x0cu) & 0xf0007f73u) != 0x30000802u) {
+        platform_debug_mark(PLATFORM_STAGE_PLL_CONFIG, hw_read32(rcc_base + 0x0cu));
         return false;
     }
-    modify(RCC, 0u, 1u << 24);
-    if (!wait_stage(PLATFORM_STAGE_PLL_READY, RCC, 1u << 25, 1u << 25)) return false;
-    modify(RCC + 8u, 7u, 2u);
-    if (!wait_stage(PLATFORM_STAGE_PLL_SWITCH, RCC + 8u, 7u << 3, 2u << 3)) return false;
-    hw_write32(SYST + 4u, 0x00ffffffu);
-    hw_write32(SYST + 8u, 0u);
-    hw_write32(SYST, 5u); /* CPU clock, enabled, NO SysTick IRQ */
-    platform_time_reset(&clock_state, hw_read32(SYST + 8u));
+    modify(rcc_base, 0u, 1u << 24);
+    if (!wait_stage(PLATFORM_STAGE_PLL_READY, rcc_base, 1u << 25, 1u << 25)) return false;
+    modify(rcc_base + 8u, 7u, 2u);
+    if (!wait_stage(PLATFORM_STAGE_PLL_SWITCH, rcc_base + 8u, 7u << 3, 2u << 3)) return false;
+    hw_write32(syst_base + 4u, 0x00ffffffu);
+    hw_write32(syst_base + 8u, 0u);
+    hw_write32(syst_base, 5u); /* CPU clock, enabled, NO SysTick IRQ */
+    platform_time_reset(&clock_state, hw_read32(syst_base + 8u));
     clock_initialized = true;
     platform_debug_mark(PLATFORM_STAGE_SYSTICK_READY, 0u);
-    modify(RCC + 0x34u, 0u, (1u << 0) | (1u << 2));
-    (void)hw_read32(RCC + 0x34u);
-    hw_write32(GPIOC + 0x28u, 1u << 6);
-    modify(GPIOC + 4u, 1u << 6, 0u);
-    modify(GPIOC + 8u, 3u << 12, 2u << 12);
-    modify(GPIOC + 12u, 3u << 12, 0u);
-    modify(GPIOC, 3u << 12, 1u << 12);
+    modify(rcc_base + 0x34u, 0u, (1u << 0) | (1u << 2));
+    (void)hw_read32(rcc_base + 0x34u);
+    gpio_output_low(GPIOC, 6u, 2u);
     /* Status LED (owner, 2026-11-20): PA4 push-pull output, active-LOW (driving PA4 low lights it: LED on ->
      * GPIOA_BRR, off -> GPIOA_BSRR). Latched ON before output mode; main.c blinks it
      * for 3 s after every reset and then leaves it OFF (no idle LED current). */
-    hw_write32(GPIOA + 0x28u, PLATFORM_LED_PIN);
-    modify(GPIOA + 4u, PLATFORM_LED_PIN, 0u);
-    modify(GPIOA + 8u, 3u << 8, 0u);
-    modify(GPIOA + 12u, 3u << 8, 0u);
-    modify(GPIOA, 3u << 8, 1u << 8);
-    modify(GPIOA + 4u, (1u << 9) | (1u << 10), 0u);
-    modify(GPIOA + 8u, (3u << 18) | (3u << 20), (2u << 18) | (2u << 20));
-    modify(GPIOA + 12u, (3u << 18) | (3u << 20), (1u << 18) | (1u << 20));
-    modify(GPIOA + 0x24u, (15u << 4) | (15u << 8), (1u << 4) | (1u << 8));
-    modify(GPIOA, (3u << 18) | (3u << 20), (2u << 18) | (2u << 20));
-    modify(RCC + 0x40u, 0u, 1u << 14);
-    (void)hw_read32(RCC + 0x40u);
-    hw_write32(UART, 0u);
-    if (!wait_stage(PLATFORM_STAGE_UART_DISABLE, UART + 0x1cu, (1u << 21) | UART_REACK, 0u)) return false;
+    gpio_output_low(gpioa_base, 4u, 0u);
+    modify(gpioa_base + 4u, (1u << 9) | (1u << 10), 0u);
+    modify(gpioa_base + 8u, (3u << 18) | (3u << 20), (2u << 18) | (2u << 20));
+    modify(gpioa_base + 12u, (3u << 18) | (3u << 20), (1u << 18) | (1u << 20));
+    modify(gpioa_base + 0x24u, (15u << 4) | (15u << 8), (1u << 4) | (1u << 8));
+    modify(gpioa_base, (3u << 18) | (3u << 20), (2u << 18) | (2u << 20));
+    modify(rcc_base + 0x40u, 0u, 1u << 14);
+    (void)hw_read32(rcc_base + 0x40u);
+    hw_write32(uart_base, 0u);
+    if (!wait_stage(PLATFORM_STAGE_UART_DISABLE, uart_base + 0x1cu, (1u << 21) | UART_REACK, 0u)) return false;
     /* G030 USART1 is the FULL instance with8-byte FIFOs (RM0454 section26.4).
      * RX is serviced by DMA (CR3.DMAR6) with DDRE13: a reception error stops
      * the request at the erroneous byte until the IRQ flushes and clears it.
@@ -690,40 +700,40 @@ bool platform_init(void)
      * TXFTIE23 uses four empty slots (CR3.TXFTCFG[31:29]=010).
      * TC still means the FIFO AND physical shift register have finished. */
     platform_debug_mark(PLATFORM_STAGE_UART_FIFO, 0u);
-    hw_write32(UART, UART_FIFOEN | UART_OVER8);  /* OVER8 only writable while UE=0 */
-    if ((hw_read32(UART) & UART_FIFOEN) == 0u) {
-        platform_debug_mark(PLATFORM_STAGE_UART_FIFO, hw_read32(UART));
+    hw_write32(uart_base, UART_FIFOEN | UART_OVER8);  /* OVER8 only writable while UE=0 */
+    if ((hw_read32(uart_base) & UART_FIFOEN) == 0u) {
+        platform_debug_mark(PLATFORM_STAGE_UART_FIFO, hw_read32(uart_base));
         return false;
     }
-    modify(RCC + 0x54u, 3u, UART_CLKSEL);
-    hw_write32(UART + 4u, UART_RTOEN);           /* FW231: receiver timeout on (fast start); RTOR set per reply */
-    hw_write32(UART + 0x14u, 150u);
-    hw_write32(UART + 8u, UART_TXFT_HALF | UART_EIE | UART_DMAR | UART_DDRE);
-    if ((hw_read32(UART + 8u) & (UART_TXFTCFG_MASK | UART_RXFTCFG_MASK | UART_RXFTIE | UART_EIE | UART_DMAR | UART_DDRE)) != (UART_TXFT_HALF | UART_EIE | UART_DMAR | UART_DDRE)) {
-        platform_debug_mark(PLATFORM_STAGE_UART_FIFO, hw_read32(UART + 8u));
+    modify(rcc_base + 0x54u, 3u, UART_CLKSEL);
+    hw_write32(uart_base + 4u, UART_RTOEN);           /* FW231: receiver timeout on (fast start); RTOR set per reply */
+    hw_write32(uart_base + 0x14u, 150u);
+    hw_write32(uart_base + 8u, UART_TXFT_HALF | UART_EIE | UART_DMAR | UART_DDRE);
+    if ((hw_read32(uart_base + 8u) & (UART_TXFTCFG_MASK | UART_RXFTCFG_MASK | UART_RXFTIE | UART_EIE | UART_DMAR | UART_DDRE)) != (UART_TXFT_HALF | UART_EIE | UART_DMAR | UART_DDRE)) {
+        platform_debug_mark(PLATFORM_STAGE_UART_FIFO, hw_read32(uart_base + 8u));
         return false;
     }
-    hw_write32(UART + 0x2cu, 0u);
-    hw_write32(UART + 12u, UART_BRR_VALUE);
-    hw_write32(UART + 0x20u, 0xffffffffu);
+    hw_write32(uart_base + 0x2cu, 0u);
+    hw_write32(uart_base + 12u, UART_BRR_VALUE);
+    hw_write32(uart_base + 0x20u, 0xffffffffu);
     rx_boundary = rx_consumed = 0u; uart_fault_bits = 0u;
     for (unsigned i = 0u; i < PLATFORM_UART_COUNTS; ++i) uart_counts[i] = 0u;
     tx_data = NULL; tx_size = tx_at = 0u; tx_busy = tx_complete = tx_dma_active = tx_dma_wait_tc = false;transfer_failed=0;
-    hw_write32(UART, UART_FIFOEN | UART_OVER8 | 1u | UART_RE | (1u << 3) | (1u<<8) | UART_RTOIE); /* FIFO,OVER8?,UE,RE,TE,PEIE,RTOIE */
-    if ((hw_read32(UART) & (UART_FIFOEN | UART_IDLEIE | UART_RXFNEIE | (1u<<8))) != (UART_FIFOEN | (1u<<8))) {
-        platform_debug_mark(PLATFORM_STAGE_UART_FIFO, hw_read32(UART));
+    hw_write32(uart_base, UART_FIFOEN | UART_OVER8 | 1u | UART_RE | (1u << 3) | (1u<<8) | UART_RTOIE); /* FIFO,OVER8?,UE,RE,TE,PEIE,RTOIE */
+    if ((hw_read32(uart_base) & (UART_FIFOEN | UART_IDLEIE | UART_RXFNEIE | (1u<<8))) != (UART_FIFOEN | (1u<<8))) {
+        platform_debug_mark(PLATFORM_STAGE_UART_FIFO, hw_read32(uart_base));
         return false;
     }
-    if (!wait_stage(PLATFORM_STAGE_UART_ENABLE, UART + 0x1cu, (1u << 21) | UART_REACK, (1u << 21) | UART_REACK)) return false;
+    if (!wait_stage(PLATFORM_STAGE_UART_ENABLE, uart_base + 0x1cu, (1u << 21) | UART_REACK, (1u << 21) | UART_REACK)) return false;
     /* DMA1/DMAMUX: channel1 IRQ9 priority1; never clear global GIF. */
-    modify(RCC+0x28u,1u,0u);modify(RCC+0x38u,0u,1u);(void)hw_read32(RCC+0x38u);
+    modify(rcc_base+0x28u,1u,0u);modify(rcc_base+0x38u,0u,1u);(void)hw_read32(rcc_base+0x38u);
     hw_write32(DMA1+8u,0u);
     if(hw_read32(DMA1+8u)&1u)return false;
     hw_write32(DMA1+4u,DMA_EVENT_FLAGS);hw_write32(DMAMUX1,51u);
     /* RX channel2 (reset state after the quiesce reset released above): arm
      * circular; bytes already in the FIFO move as soon as it is enabled. */
     hw_write32(DMAMUX1+4u,50u);
-    hw_write32(RXDMA_CNDTR,RX_RING_SIZE);hw_write32(RXDMA_CPAR,(uint32_t)(UART+0x24u));hw_write32(RXDMA_CMAR,(uint32_t)(uintptr_t)rx_ring);
+    hw_write32(RXDMA_CNDTR,RX_RING_SIZE);hw_write32(RXDMA_CPAR,(uint32_t)(uart_base+0x24u));hw_write32(RXDMA_CMAR,(uint32_t)(uintptr_t)rx_ring);
 #ifdef PLATFORM_UART_TEST
     platform_test_rx_dma_target(rx_ring,RX_RING_SIZE);
 #endif
@@ -891,21 +901,24 @@ void platform_uart_counts(uint32_t out[PLATFORM_UART_COUNTS]) { if(!out)return;u
 bool platform_uart_tx_idle(void) { return !tx_busy; }
 /* Caller: TX idle, foreground. Reprograms clock/BRR/OVER8 with UE=0; RX DMA (CR3)
  * stays armed. Error flags raised by the switch itself are flushed and cleared.
- * FW231: 1 Mbaud (HSI16, BRR16, qualified), 2 Mbaud (SYSCLK 64 MHz, OVER16, BRR 32, exact),
- * 3 Mbaud (SYSCLK, OVER8, USARTDIV 43 = 2.977 Mbaud). Anything else is refused. */
+ * fast18 (v1.1 Stage 6): the stock XL330 rates. 1 Mbaud keeps the qualified HSI16 / BRR 16 setting; the others run the
+ * UART from SYSCLK 64 MHz: 9600 BRR 6667 (-0.005 %), 57600 BRR 1111 (+0.01 %), 115200 BRR 556 (-0.08 %), 2M BRR 32 (exact),
+ * 3M OVER8 USARTDIV 43 (2.977 Mbaud, -0.78 %, qualified), 4M BRR 16 (exact). Anything else is refused (bus.c's rate
+ * list). Divider = kernel clock / bps rounded to nearest (flash: a formula, not a table; same values). byte_us: one byte's
+ * wire time, rounded up (the transmit limits). */
 bool platform_uart_set_baud(uint32_t bps)
 {
-    uint32_t clksel, brr, over8;
-    if (bps == 1000000u) { clksel = UART_CLKSEL; brr = UART_BRR_VALUE; over8 = 0u; }
-    else if (bps == 2000000u) { clksel = UART_FAST_CLKSEL; brr = 32u; over8 = 0u; }
-    else if (bps == 3000000u) { clksel = UART_FAST_CLKSEL; brr = UART_FAST_BRR; over8 = UART_FAST_OVER8; }
-    else return false;
+    if (!bus_baud_supported(bps)) return false;
+    const uint32_t clksel = bps == 1000000u ? UART_CLKSEL : UART_FAST_CLKSEL,
+                   brr = bps == 3000000u ? UART_FAST_BRR : ((bps == 1000000u ? 16000000u : 64000000u) + bps / 2u) / bps,
+                   over8 = bps == 3000000u ? UART_FAST_OVER8 : 0u;
     uint32_t irq = platform_irq_save();
     if (tx_busy) { platform_irq_restore(irq); return false; }
     uint32_t cr1 = hw_read32(UART);
     hw_write32(UART, cr1 & ~1u);
     modify(RCC + 0x54u, 3u, clksel);
     hw_write32(UART + 12u, brr);
+    uart_byte_us = (10000000u + bps - 1u) / bps;
     cr1 = (cr1 & ~(1u << 15)) | over8;
     hw_write32(UART, cr1 & ~1u);
     hw_write32(UART, cr1 | 1u);
@@ -1005,7 +1018,9 @@ bool platform_uart_transmit(const uint8_t *data, uint16_t size)
     }
     tx_claim_locked(data, size);
     platform_irq_restore(saved);
-    bool ok = uart_wait(UART_REACK, 0u, start);
+    /* fast18: the limits scale with the reply's wire time (640 B at 9600 = 667 ms; 1 below ~190 B at 9600, always at >= 1M) */
+    const uint32_t k = 1u + (uint32_t)size * uart_byte_us / UART_TX_TIMEOUT_US, limit_us = k * UART_TX_TIMEOUT_US;
+    bool ok = uart_wait(UART_REACK, 0u, start, limit_us);
     if (ok) {
         saved = platform_irq_save();
         ok = tx_arm_locked(data, size);
@@ -1013,7 +1028,7 @@ bool platform_uart_transmit(const uint8_t *data, uint16_t size)
         /* No byte feeding or RX cleanup in foreground. Even if sensor IRQ2
          * occupies foreground for almost1ms, UART IRQ0 runs at wire deadlines. */
         for (uint32_t polls = 0u; ok && tx_busy; ++polls) {
-            if ((uint32_t)(hw_micros() - start) >= UART_TX_TIMEOUT_US || polls >= WAIT_POLLS) {
+            if ((uint32_t)(hw_micros() - start) >= limit_us || polls >= k * WAIT_POLLS) {
                 ok = false; break;
             }
             platform_watchdog_reload();
@@ -1021,7 +1036,7 @@ bool platform_uart_transmit(const uint8_t *data, uint16_t size)
         }
         ok = ok && tx_complete && !transfer_failed;
     }
-    if (ok) ok = uart_wait(UART_REACK, UART_REACK, start);
+    if (ok) ok = uart_wait(UART_REACK, UART_REACK, start, limit_us);
     if(ok){
         saved=platform_irq_save();uint32_t status=hw_read32(UART+0x1cu);
         if((status&15u)!=0u)UART_ERROR(2u|((status&15u)<<8)); /* counted when the IRQ clears it */

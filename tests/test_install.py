@@ -879,7 +879,8 @@ def test_h3_install_refuses_a_servo_at_57600(sim_bus, records, fw231_at):
     assert (ours.mode, factory.mode, port.baudrate, wire.uncertain) == ("app", "stock", 1_000_000, False)
     r = last_receipt(records)
     assert (r["in_loader"], r["phase"]) == (False, None)
-    assert sorted(r["steps"][-1]["censuses"]) == ["2000000", "3000000", "57600"]
+    assert sorted(r["steps"][-1]["censuses"]) == ["115200", "2000000", "3000000", "4000000", "57600", "9600"]
+    assert r["steps"][-1]["skipped_bauds"] == []
     assert wire.ping(1)["firmware"] == 231                         # host back at 1 Mbaud, bus usable
 
 
@@ -1421,3 +1422,76 @@ def test_install_requires_torque_off_readback_before_loader_entry(sim_bus, recor
             install.update(wire, servo_id=1, records=records)
     assert error.value.recovery is None
     assert tx_frames(port, 0xF9) == [] and servo.mode == mode and servo.enabled
+
+
+# ---------------------------------------------------------------------------------------------- garbled loader banner
+# Every byte a U2D2 on macOS received at 57,600 baud after an F9 acknowledgement (six-servo arm, 2026-12-02): the
+# host's switch to 57,600 landed in the loader's banner, and only its tail "Yes\r\n" is intact. The loader still waits
+# for its '#' prompt, which the handshake then sends once (as `recover --loader-fresh` does).
+SERVO4_BANNER = bytes.fromhex("00" * 38 + "0582828202f281c1c2c1e28282fa9b326565d44818242a5154489d905965730d0a")
+
+
+def prompts(port):
+    """'#' prompts the host sent to the loader."""
+    return sum(d == b"#" for _, d in port.tx_log)
+
+
+def run_events(records):
+    run = sorted((records / "_runs").iterdir())[-1]
+    return [json.loads(line) for line in (run / "wire.jsonl").read_text().splitlines()]
+
+
+def test_garbled_banner_with_its_tail_gets_one_prompt(sim_bus, records, installed):
+    assert b"RDP : Yes\r\n" not in SERVO4_BANNER
+    s = installed(1)[0]
+    s.banner_wire = SERVO4_BANNER
+    wire, port = sim_bus([s])
+    r = install.update(wire, servo_id=1, records=records)
+    assert r["completed"] and in_place(s) and s.mode == "app" and not wire.uncertain
+    assert prompts(port) == 1
+    tail = [e for e in run_events(records) if e["event"] == "loader_banner_tail"]
+    assert [e["hex"] for e in tail] == [SERVO4_BANNER.hex()]
+
+
+def test_clean_banner_logs_no_tail_match(sim_bus, records, installed):
+    s = installed(1)[0]
+    wire, port = sim_bus([s])
+    assert install.update(wire, servo_id=1, records=records)["completed"]
+    assert prompts(port) == 1
+    assert not [e for e in run_events(records) if e["event"] == "loader_banner_tail"]
+
+
+@pytest.mark.parametrize("banner", [SERVO4_BANNER[:-5] + b"\x9d\x90\x00\x00\x00", SERVO4_BANNER + b"\x00",
+                                    SERVO4_BANNER + b"\x82\x82", b""],
+                         ids=["no tail", "bytes after the tail", "tail only in the middle", "nothing"])
+def test_garbled_banner_without_its_tail_latches_before_any_prompt(sim_bus, records, installed, banner):
+    s = installed(1)[0]
+    s.banner_wire = banner
+    wire, port = sim_bus([s])
+    with pytest.raises(InstallError) as e:
+        install.update(wire, servo_id=1, records=records)
+    assert isinstance(e.value.__cause__, BusUncertain)
+    assert "missing loader token b'RDP : Yes\\r\\n'" in str(e.value.__cause__)
+    assert prompts(port) == 0 and s.mode == "loader" and s.loader_text == "banner"
+
+
+def test_tail_but_no_prompt_echo_latches_after_one_prompt(sim_bus, records, installed):
+    s = installed(1)[0]
+    s.banner_wire = SERVO4_BANNER
+    s.on_text = lambda data: b""
+    wire, port = sim_bus([s])
+    with pytest.raises(InstallError) as e:
+        install.update(wire, servo_id=1, records=records)
+    assert isinstance(e.value.__cause__, BusUncertain)
+    assert "missing loader token b'#'" in str(e.value.__cause__)
+    assert prompts(port) == 1 and s.mode == "loader"
+
+
+def test_banner_longer_than_its_bound_latches_even_with_the_tail(sim_bus, records, installed):
+    s = installed(1)[0]
+    s.banner_wire = b"\x00" * 300 + b"Yes\r\n"
+    wire, port = sim_bus([s])
+    with pytest.raises(InstallError) as e:
+        install.update(wire, servo_id=1, records=records)
+    assert "no loader token within the bounded banner" in str(e.value.__cause__)
+    assert prompts(port) == 0

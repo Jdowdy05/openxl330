@@ -156,7 +156,8 @@ def test_no_codec_constants_in_the_repository(codec_scan, readout_scan):
     # The modules that implement a forward CRC-16: the package's framing, and the firmware's build-time image check
     # (device-block CRC; part of the pinned release source). Every other check still applies to them.
     homes = {(PACKAGE / "_protocol" / "framing.py").resolve(), (REPO / "firmware" / "tests" / "check_image.py").resolve()}
-    scanners = {REPO / "tests" / "conftest.py", Path(__file__).resolve()}   # they spell out the patterns they flag
+    # they spell out the patterns they flag (the vendored release gate holds the same detectors)
+    scanners = {REPO / "tests" / "conftest.py", Path(__file__).resolve(), REPO / "tools" / "release_gate.py"}
     found = {p.relative_to(REPO).as_posix(): readout_scan(p.read_bytes(), crc_home=p.resolve() in homes)
              for p in files if p.suffix == ".py" and p.resolve() not in scanners}
     assert any(name.startswith("examples/") for name in found) and any(name.startswith("tests/") for name in found)

@@ -38,9 +38,10 @@ PROGRAM_LIMIT = 0x0800E000          # first byte of the servo's own calibration/
 PROGRAM_MAX = PROGRAM_LIMIT - PROGRAM_BASE
 
 # Newest first. The first entry is the default. Bundle only qualified firmware.
-# 0.2.0: fast17 (release 17, ABI 5) for the XL330-M288 and, as a beta, the XL330-M077, each as a performance image (the
-# default) and a logging image (the DAQ drain and extra counters; no ID log). release_for() picks one.
-RELEASES = ("fw231-comp2-fast17", "fw231-comp2-fast17-log", "fw231-comp2-fast17-m077", "fw231-comp2-fast17-m077-log")
+# fast18 (release 18, ABI 6) for the XL330-M288 and, as a beta, the XL330-M077, each as a performance image (the
+# default; the settings log: ID and saved start-up rate) and a logging image (the DAQ drain and extra counters; no
+# settings log). release_for() picks one.
+RELEASES = ("fw231-comp2-fast18", "fw231-comp2-fast18-log", "fw231-comp2-fast18-m077", "fw231-comp2-fast18-m077-log")
 DEFAULT_RELEASE = RELEASES[0]
 VARIANTS = ("performance", "logging")
 
@@ -142,11 +143,12 @@ class Release:
                 raise Error(_CORRUPT.format(name=name, why="known_loaders is not a table of 8-digit CRC-32 values"))
             self.model = m.get("model", 1200)
             self.set_id = m.get("set_id", False)            # the image has the ID log (register 1144)
+            self.save_baud = m.get("save_baud", False)      # ... and the saved start-up rate (register 1148)
             self.kind = m.get("kind", "performance")        # 'performance' or 'logging' (DAQ drain + counters)
             self.beta = m.get("beta", False)
-            if (type(self.set_id) is not bool or type(self.beta) is not bool
-                    or self.kind not in ("performance", "logging")):
-                raise Error(_CORRUPT.format(name=name, why="set_id, beta or kind is not valid"))
+            if (type(self.set_id) is not bool or type(self.save_baud) is not bool or type(self.beta) is not bool
+                    or self.kind not in ("performance", "logging") or (self.save_baud and not self.set_id)):
+                raise Error(_CORRUPT.format(name=name, why="set_id, save_baud, beta or kind is not valid"))
             if type(self.model) is not int or models.by_number(self.model) is None or (
                     models.for_variant(m["variant"]) is not models.by_number(self.model)):
                 raise Error(_CORRUPT.format(name=name, why="unknown model, or a model its variant is not built for"))

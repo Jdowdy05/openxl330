@@ -14,8 +14,8 @@ from pathlib import Path
 
 from . import (AdapterWarning, Bus, BusUncertain, Calibration, CalibrationError, Error, NoReply, Rejected, Status,
                __version__, images, install)
-from .bus import BUS_BAUDS
-from .registers import TORQUE_ENABLE
+from .registers import BAUD_RATES, TORQUE_ENABLE, rate_text
+from .servo import save_preflight, save_rate
 from .wire import APP_BAUD, LOADER_BAUD
 
 PERMANENT_ID = ("Installing keeps the ID the servo has on its stock firmware, so set a unique ID in Dynamixel Wizard "
@@ -25,6 +25,9 @@ CONFIRM = "This replaces the stock firmware; there is no supported way back. Con
 EXPERIMENTAL_NOTE = ("EXPERIMENTAL: tested on one bench with two XL330-M288 servos; see docs/experimental.md before "
                      "relying on it.")
 FLASH_ALL_CONFIRM = "This replaces the stock firmware of every servo marked 'install' above. Continue? [y/N] "
+SAVED_RATE_NOTE = ("A servo with a saved start-up rate listens at 1 Mbaud for its first 200 ms after power-up, then "
+                   "runs at the saved rate. A ping to it at 1 Mbaud inside those 200 ms keeps 1 Mbaud for that power "
+                   "cycle. `scan --all-bauds` finds a servo at any of the seven rates. Do not cut power during a save.")
 FACTORY_ID_WARNING = ("warning: factory default ID 1; set a unique ID in Dynamixel Wizard first if this servo will share "
                       "a bus")
 
@@ -108,7 +111,8 @@ def _parser():
     command("version", "Show the package version and bundled releases.")
     command("scan", "Find servos on the bus.").add_argument(
         "--all-bauds", action="store_true",
-        help="also try 2 and 3 Mbaud, 57600 and 115200 baud (about 0.8 s each), then return to --baud")
+        help="also try the other rates openxl330 runs at: 2, 3 and 4 Mbaud, 57600, 115200 and 9600 baud (about 0.8 s "
+             "each), then return to --baud")
 
     first = command("install", "Install the bundled firmware on a factory servo and keep its ID.",
                     "Install the bundled firmware on a factory servo (stock ROBOTIS firmware) and keep its ID. "
@@ -161,9 +165,21 @@ def _parser():
                          help="the servo was power-cycled since the failed install, so the loader waits for its first "
                               "prompt")
 
-    baud = command("set-baud", "Change the baud rate of the bus.")
-    baud.add_argument("--to", type=int, choices=BUS_BAUDS, required=True, metavar="BPS",
-                      help=f"the new baud rate: {', '.join(map(str, BUS_BAUDS))}")
+    baud = command("set-baud", "Change the baud rate of the bus (and, with --save, the servos' start-up rate).",
+                   "Change the baud rate of every openxl330 servo at --baud, and of the host. Release 18 and later run "
+                   "at all seven rates; older releases at 1, 2 and 3 Mbaud only. The ID of each servo must be free at "
+                   "the new rate.",
+                   epilog=SAVED_RATE_NOTE)
+    baud.add_argument("--to", type=int, choices=BAUD_RATES, required=True, metavar="BPS",
+                      help=f"the new baud rate: {', '.join(map(str, BAUD_RATES))}")
+    baud.add_argument("--save", action="store_true",
+                      help="also keep it as the servos' start-up rate (release 18 performance images; servos OFF)")
+    save_baud = command("save-baud", "Keep the rate the servos run at now as their start-up rate, or clear it.",
+                        "Keep --baud, the rate the servos run at now, as their start-up rate (openxl330 release 18 "
+                        "performance images, servos OFF), or drop it with --clear.", epilog=SAVED_RATE_NOTE)
+    save_baud.add_argument("--ids", type=_ids, metavar="SPEC", required=True, help="ID range 1-6 or list 1,3,5")
+    save_baud.add_argument("--clear", action="store_true",
+                           help="drop the saved rate: the servos start at 1 Mbaud (or their device block's rate)")
     group_commands = (
         ("configure", "Configure PD gains while torque is off."),
         ("status", "Show servo state, faults and firmware release."),
@@ -217,7 +233,8 @@ def _experimental_parser(parent):
     flash = command("flash-all", "Install on every stock XL330-M288 on the bus; each keeps its ID.",
                     "Install the bundled firmware on every stock XL330-M288 on the bus, one at a time in ID order; "
                     "each keeps its ID and starts at 1 Mbaud. Servos already on openxl330 firmware are skipped. The "
-                    "bus is scanned at 57600, 1M, 2M, 3M and 115200 baud first, and the run is refused before anything is "
+                    "bus is scanned first at the seven rates openxl330 runs at (57600, 1M, 2M, 3M, 4M, 115200 and 9600 "
+                    "baud; a rate the adapter refuses is skipped), and the run is refused before anything is "
                     "installed if two servos share an ID, an ID answers at several bauds, a device answers with an "
                     "error, or a servo is not an XL330-M288. Other stock servos stay on the bus and are checked after "
                     "each install.")
@@ -690,18 +707,49 @@ def _off(args, bus):
 
 
 def _set_baud(args, bus):
-    result = bus.set_baud(args.to)
+    result = bus.set_baud(args.to, save=args.save)
     if result["missing"]:
         raise Error(f'Baud {args.to} unconfirmed for IDs {_id_list(result["missing"])} '
                     f'(confirmed IDs: {_id_list(result["confirmed"])}). '
                     f'Check for those IDs at {result["previous"]} and {args.to} baud with scan --all-bauds.')
     if not result["confirmed"]:
         raise Error(f'no servo confirmed {args.to} baud. Check which servos answer with scan --all-bauds.')
-    _show(args, result, ("Baud", "Confirmed", "Missing"),
-          [(result["baud"], _id_list(result["confirmed"]), _id_list(result["missing"]))])
+    headers, row = ("Baud", "Confirmed", "Missing"), [result["baud"], _id_list(result["confirmed"]),
+                                                      _id_list(result["missing"])]
+    if args.save:
+        headers, row = headers + ("Saved",), row + [_id_list(result["saved"])]
+    _show(args, result, headers, [row])
     if result["baud"] != APP_BAUD:
-        print(f"note: the bus now runs at {result['baud']} baud: pass --baud {result['baud']} on later commands. "
-              f"Servos start at {APP_BAUD} baud again after a power cycle.", file=sys.stderr)
+        print(f"note: the bus now runs at {result['baud']} baud: pass --baud {result['baud']} on later commands.",
+              file=sys.stderr)
+    if result["saved"]:
+        print(f"note: IDs {_id_list(result['saved'])} start at {result['baud']} baud after a power cycle, after 200 ms "
+              f"at {APP_BAUD} baud (a ping to a servo there keeps {APP_BAUD} baud for that power cycle). Clear it with "
+              f"`openxl330 save-baud {_port_option(args)} --baud {result['baud']} --ids "
+              f"{','.join(map(str, result['saved']))} --clear`.", file=sys.stderr)
+    elif not args.save and result["baud"] != APP_BAUD:
+        print(f"note: after a power cycle the servos start at their start-up rate again ({APP_BAUD} baud unless one "
+              f"was saved); add --save to keep {result['baud']} baud.", file=sys.stderr)
+    if result["unsaved"]:
+        raise Error("the switch stands, but the start-up rate was not saved on "
+                    + "; ".join(f"ID {i} ({why})" for i, why in sorted(result["unsaved"].items())))
+    return 0
+
+
+def _save_baud(args, bus):
+    """Save (or with --clear drop) the rate the servos run at now: every servo is checked before any write."""
+    wire, bps = bus.wire, None if args.clear else bus.port.baudrate
+    infos = {servo_id: bus.servo_info(servo_id) for servo_id in args.ids}
+    save_preflight(wire, infos, list(args.ids))
+    out = [dict(id=servo_id, **save_rate(wire, servo_id, bps)) for servo_id in args.ids]
+    _show(args, out, ("ID", "Saved", "This power cycle", "Source", "Window"),
+          [(d["id"], d["saved"] or "-", d["startup"], d["source"], d["boot_state"]) for d in out])
+    if bps is None:
+        print(f"note: IDs {_id_list(args.ids)} start at {APP_BAUD} baud (or their device block's rate) after a power "
+              f"cycle.", file=sys.stderr)
+    else:
+        print(f"note: IDs {_id_list(args.ids)} start at {rate_text(bps)} after a power cycle, after 200 ms at "
+              f"{APP_BAUD} baud (a ping to a servo there keeps {APP_BAUD} baud for that power cycle).", file=sys.stderr)
     return 0
 
 
@@ -716,6 +764,8 @@ def _dispatch(args, bus):
         return _status(args, bus)
     elif args.command == "set-baud":
         return _set_baud(args, bus)
+    elif args.command == "save-baud":
+        return _save_baud(args, bus)
     elif args.command == "set-id":
         return _set_id(args, bus)
     elif args.command == "calibrate":

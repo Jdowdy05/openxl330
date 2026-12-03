@@ -25,7 +25,8 @@ class Model:
     actuator torque constant at the output, N*m per volt at full duty (written in every PD config, 320); kp_comp /
     kd_comp: default gains with the image's gear-train compensation loaded, kp_plain / kd_plain without it (N*m/rad,
     N*m*s/rad); beta: accepted only when asked for; proven_stock: stock firmware versions a first install was proven
-    over; notes: where the constants come from."""
+    over; notes: where the constants come from; comp_default: the gear-train compensation the model's comp images
+    load at power-up, as the nine 324 words (registers.encode_comp; firmware app.c app_comp_default)."""
     number: int
     name: str
     gear_ratio: float
@@ -37,16 +38,19 @@ class Model:
     beta: bool
     proven_stock: frozenset
     notes: str
+    comp_default: tuple = ()
 
 
 M288 = Model(1200, 'XL330-M288', 288.4, 0.0504, 3.5, 0.10, 1.71, 0.043, False, frozenset({50, 52, 53}),
-             'identified on the bench: K from the 2026-11-16 plant fit, gains from the PD-comp tuning')
+             'identified on the bench: K from the 2026-11-16 plant fit, gains from the PD-comp tuning',
+             (68451, 20054, 1401, 6375, 3277, 0, 0, 9040, 0x102))
 
 _N = 77.5 / M288.gear_ratio
 M077 = Model(1190, 'XL330-M077', 77.5, M288.k_nm_per_v * _N, M288.kp_comp * _N ** 2, M288.kd_comp * _N ** 2,
              M288.kp_plain * _N ** 2, M288.kd_plain * _N ** 2, True, frozenset(),
              'assumptions scaled from the M288 by the gear ratio (K by N, gains by N squared); the published stall '
-             'torque suggests K up to 0.0208 N*m/V; to be re-identified on hardware')
+             'torque suggests K up to 0.0208 N*m/V; to be re-identified on hardware',
+             (18394, 20054, 101, 469, 12194, 0, 0, 653, 0x102))
 
 MODELS = {m.number: m for m in (M288, M077)}
 

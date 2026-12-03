@@ -12,21 +12,23 @@
  *    and only once the bus has been idle for bus_idle_us(). Row 0 and every
  *    unicast reply go out at once. Broadcast Ping keeps the stock ID * 3 ms slot.
  *    Any later instruction packet cancels a pending group reply.
- * 2. Baud: boot is always 1 Mbaud. A write of 844 (also broadcast) requests
- *    1M/2M/3M; the switch happens once the ACK (if any) has left. The first
- *    CRC-valid frame at the new baud confirms it, otherwise it reverts to the
- *    previous baud after BUS_BAUD_CONFIRM_US.
+ * 2. Baud: the UART comes up at 1 Mbaud. A write of 844 (also broadcast) requests
+ *    one of the stock rates (fast18: 9600..4M, bus_baud_code); the switch happens
+ *    once the ACK (if any) has left. The first CRC-valid frame at the new baud
+ *    confirms it, otherwise it reverts to the previous baud after
+ *    BUS_BAUD_CONFIRM_US. fast18: write 1148 saves the confirmed rate (main.c).
  * 3. Device block: 32 bytes at 0x080040C0 (right after the vector table) that the
  *    flasher patches per servo: magic "XLDC", layout 1, ID (0xFF = stock NV
- *    journal ID), start-up baud (0xFF or 3 = 1M, 4 = 2M, 5 = 3M; stock EEPROM 8
- *    codes), one reserved 0xFF, 20-byte label, CRC16 (Protocol2 CRC over bytes
+ *    journal ID), start-up baud (0xFF = 1M, else the stock EEPROM 8 code 0..6;
+ *    fast17 and older accept 3..5 only), one reserved 0xFF, 20-byte label, CRC16 (Protocol2 CRC over bytes
  *    0..27), two reserved 0xFF.
  * 4. Start-up baud with a rescue window: the UART always comes up at 1 Mbaud. If
- *    the block asks for 2M/3M, the servo keeps listening at 1 Mbaud for
- *    BUS_RESCUE_US and then switches; any CRC-valid frame heard at 1 Mbaud in that
- *    window keeps 1 Mbaud for this power cycle. So a servo is never stranded: power
- *    it up while a host pings at 1 Mbaud (the loader is reachable only through the
- *    application). */
+ *    the start-up rate (fast18: the saved rate, else the block's) is not 1M, the
+ *    servo keeps listening at 1 Mbaud for BUS_RESCUE_US and then switches; a PING
+ *    to its ID or broadcast heard at 1 Mbaud in that window (fast18; any CRC-valid
+ *    frame before) keeps 1 Mbaud for this power cycle. So a servo is never
+ *    stranded: power it up while a host pings at 1 Mbaud (the loader is reachable
+ *    only through the application). */
 #include <stdbool.h>
 #include <stdint.h>
 #include "protocol.h"
@@ -48,14 +50,18 @@ enum {
     BUS_DEVCFG_LABEL = 20u,
     BUS_DEVCFG_MAGIC = 0x43444c58u, /* "XLDC" little-endian */
     BUS_DEVCFG_ADDRESS = 0x080040c0u,
-    BUS_RESCUE_US = 1500000u
+    BUS_RESCUE_US = 200000u   /* fast18 (owner 2026-12-01): 200 ms, was 1.5 s */
 };
 
+/* fast18: the stock XL330 rates; code = stock EEPROM address 8 code: 0 9600, 1 57600, 2 115200, 3 1M, 4 2M, 5 3M, 6 4M. */
+uint8_t bus_baud_code(uint32_t bps);                /* 0xFF if unsupported */
+uint32_t bus_baud_bps(uint8_t code);                /* 0 if not 0..6 */
 bool bus_baud_supported(uint32_t bps);
 uint32_t bus_byte_ns(uint32_t bps);                 /* 10 bits per byte; 0 if unsupported */
-uint32_t bus_wire_us(uint32_t bytes, uint32_t bps); /* rounded up */
+uint32_t bus_wire_us(uint32_t bytes, uint32_t bps); /* rounded up; UINT32_MAX where it would overflow */
 uint32_t bus_idle_us(uint32_t bps);                 /* 3 byte times, at least 20 us */
-uint8_t bus_baud_index(uint32_t bps);               /* stock EEPROM address 8 code: 3=1M 4=2M 5=3M */
+uint32_t bus_frame_gap_us(uint32_t bps);            /* inter-byte limit of a frame: 3 ms (5 ms at 9600) */
+uint32_t bus_rto_bits(uint32_t gap_us, uint32_t bps); /* receiver timeout for a gap: ceil(gap * bps / 1e6), >= 1 */
 
 enum { BUS_REPLY_NONE = 0, BUS_REPLY_DIRECT, BUS_REPLY_CHAIN, BUS_REPLY_SLOT, BUS_REPLY_FAST };
 typedef struct {
@@ -143,11 +149,13 @@ typedef struct {
     uint32_t switches, confirms, reverts;
 } bus_baud;
 void bus_baud_init(bus_baud *);
-/* 0 accepted (or already at that baud), 4 unsupported value, 7 a switch is in progress. */
+/* 0 accepted (or already at that baud), 4 unsupported value, 7 a switch is in progress. Accepted also ends the start-up
+ * window (fast18 review P1-B1: the host has taken the rate). */
 uint8_t bus_baud_request(bus_baud *, uint32_t bps);
 bool bus_baud_switch_ready(const bus_baud *); /* PENDING: caller switches the UART to ->target */
 void bus_baud_switched(bus_baud *, bool ok, uint32_t now);
-void bus_baud_frame(bus_baud *);              /* a CRC-valid frame arrived: confirms */
+void bus_baud_frame(bus_baud *);              /* a CRC-valid frame arrived: confirms an 844 switch */
+void bus_baud_rescue(bus_baud *);             /* fast18: a PING to us / broadcast at 1M, or an accepted 844, in the start-up window */
 bool bus_baud_revert_due(const bus_baud *, uint32_t now); /* caller switches the UART to ->previous */
 void bus_baud_reverted(bus_baud *, bool ok, uint32_t now);
 uint32_t bus_baud_word(const bus_baud *);     /* read 844: current bps | 1 while unconfirmed */

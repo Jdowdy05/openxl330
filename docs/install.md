@@ -34,7 +34,7 @@ Installing openxl330 replaces the stock firmware of an **XL330-M288**. This inst
 Each model has two bundled images. The installer picks the one for the servo's model:
 
 - **performance** (the default): the controller and the bus features, including the ID change over the bus;
-- **logging** (`--variant logging`): adds the 2 kHz data-acquisition drain (register 1536) and extra diagnostic counters. It is meant for system identification and debugging. It has no room for the ID log, so `set-id` does not work on it, and installing it erases an ID set with `set-id` (`update` refuses that unless you pass `--allow-id-change`).
+- **logging** (`--variant logging`): adds the 2 kHz data-acquisition drain (register 1536) and extra diagnostic counters. It is meant for system identification and debugging. It has no settings log, so `set-id` and `save-baud` do not work on it. After installing it the servo answers at its stock ID at 1 Mbaud: `update` refuses to drop an ID set with `set-id` unless you pass `--allow-id-change`, and it drops a saved start-up rate with a warning.
 
 `update` keeps the variant the servo runs unless you pass `--variant`.
 
@@ -48,9 +48,11 @@ openxl330 update --port /dev/ttyUSB0 --id 4
 
 The update uses the bundled image. If an older tool set a device-block ID override, updating would return the servo to its stock nonvolatile ID. The installer requires `--allow-id-change` for that case and checks for collisions. Any previous device-block label or start-up baud override is removed by the bundled image.
 
+The servo must run at 1 Mbaud. If the bus runs at another rate, switch it back first with `openxl330 set-baud --port PORT --baud RATE --to 1000000`. A saved start-up rate is kept: the update clears it before the loader starts, so the new image comes up at 1 Mbaud, and saves it again once the install is verified. Updating to a logging image drops it, and the run says so. Before the loader starts, the installer also pings the other six rates and refuses if another servo uses the same ID there; a rate the adapter cannot run is skipped.
+
 ## Change an ID after installing
 
-Servos running an openxl330 release 17 performance image can change their ID over the bus. The logging images have no room for the ID log, so they cannot. The servo must be OFF, and the new ID free:
+Servos running an openxl330 release 17+ performance image can change their ID over the bus. The logging images have no settings log, so they cannot. The servo must be OFF, and the new ID free at every rate:
 
 ```sh
 openxl330 set-id --port PORT --id 2 --new-id 6
@@ -62,7 +64,20 @@ An update keeps an ID set this way when the new release has an ID log (release 1
 
 During the update the servo answers at its stock ID until the ID is put back, so that ID must be free. Factory servos all start at ID 1: after giving several of them IDs with set-id, update them one at a time, alone on the bus or with the other ID-1 servos disconnected.
 
+Keep the servo powered during the change. About once every 250 changes (IDs and saved rates share one settings page) the firmware erases and re-writes that page, which takes about 35 ms; a power cut then loses both the logged ID and any saved start-up rate, and the servo comes back at its stock ID at 1 Mbaud.
+
 If the reply to a set-id is lost, the error names both IDs. Find the servo with `openxl330 scan`, then run the same `set-id` command again. When the run's receipt proves the servo now at the new ID is the same servo (its calibration fingerprint), the re-run moves the host calibration entry and changes nothing on the servo.
+
+## Keep a baud rate after power-off
+
+Release 18 performance images can keep a start-up rate other than 1 Mbaud: any of 9,600, 57,600, 115,200 baud or 2, 3 or 4 Mbaud. The servos must be OFF.
+
+```sh
+openxl330 set-baud --port PORT --to 115200 --save          # switch every servo and keep the rate
+openxl330 save-baud --port PORT --baud 115200 --ids 3 --clear   # servo 3: 1 Mbaud after its next power-up
+```
+
+After power-up such a servo listens at 1 Mbaud for 200 ms, then moves to its saved rate. A ping to it at 1 Mbaud inside those 200 ms keeps it at 1 Mbaud for that power cycle. `openxl330 scan --port PORT --all-bauds` finds a servo at any of the seven rates. Each save is a settings-log write: keep the power on, as for `set-id`. See [baud rates and the start-up rate](api.md#baud-rates-and-the-start-up-rate).
 
 ## The XL330-M077 (beta)
 

@@ -1,7 +1,9 @@
+#include "le32.h"
 #include "joint_control.h"
+#include "joint_comp2.h"
 #include <limits.h>
-static uint32_t r32(const uint8_t *p){return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
-static int32_t ri32(const uint8_t *p){uint32_t n=r32(p);return n<=INT32_MAX?(int32_t)n:(int32_t)((int64_t)n-INT64_C(4294967296));}
+extern inline uint32_t fw_le32(const uint8_t *p); /* C11 external definition */
+static int32_t ri32(const uint8_t *p){uint32_t n=fw_le32(p);return n<=INT32_MAX?(int32_t)n:(int32_t)((int64_t)n-INT64_C(4294967296));}
 static inline __attribute__((always_inline)) int64_t round_shift(int64_t x,unsigned n){
  uint64_t m=x<0?UINT64_C(0)-(uint64_t)x:(uint64_t)x;
  int64_t q=(int64_t)((m+(UINT64_C(1)<<(n-1u)))>>n);
@@ -12,7 +14,7 @@ static inline __attribute__((always_inline)) int64_t round_shift(int64_t x,unsig
 static __attribute__((noinline)) int64_t round_shift8(int64_t x){return round_shift(x,8);}
 static __attribute__((noinline)) int64_t round_shift16(int64_t x){return round_shift(x,16);}
 static __attribute__((noinline)) int64_t round_shift24(int64_t x){return round_shift(x,24);}
-void joint_init(joint_control *s){*s=(joint_control){0};s->terminal=true;est32_init(&s->est);est32_init(&s->est_fast);}
+void joint_init(joint_control *s){*s=(joint_control){0};joint_init_zeroed(s);}
 /* v12: fixed fast tracker for the inertia-feedback acceleration (KF30 gains, lead 1). */
 static est32_config fast_config(const joint_control *s){est32_config f=s->config.est;f.k0=UINT32_C(737857423);f.k1=UINT32_C(69489982);f.k2=UINT32_C(3272216);f.deadzone_q20=0;f.lead_ticks=1;return f;}
 static void fast_update(joint_control *s,int64_t y){est32_config f=fast_config(s);est32_output o={0};
@@ -46,14 +48,14 @@ bool joint_plan_pwm(int64_t u,uint32_t gain,uint16_t mv,int16_t old,bool blank,j
 }
 bool joint_configure(joint_control *s,const uint8_t *p,uint16_t n){
  if(!s||!p||n!=JC_CONFIG_BYTES||!joint_off(s)||!s->terminal)return false;
- uint32_t token=r32(p);
- if(!token||token<=s->token||s->epoch==UINT32_MAX||r32(p+44)!=JC_CONFIG_MAGIC)return false;
- pd_config c={.kp_q16=ri32(p+4),.kd_q16=ri32(p+8),.torque_limit_q24=r32(p+16),
-  .est={r32(p+20),r32(p+24),r32(p+28),ri32(p+32),ri32(p+36),(uint8_t)(r32(p+40)&1u)},.blank_reversal=(r32(p+40)&0x100u)!=0};
- uint32_t gain=r32(p+12);
+ uint32_t token=fw_le32(p);
+ if(!token||token<=s->token||s->epoch==UINT32_MAX||fw_le32(p+44)!=JC_CONFIG_MAGIC)return false;
+ pd_config c={.kp_q16=ri32(p+4),.kd_q16=ri32(p+8),.torque_limit_q24=fw_le32(p+16),
+  .est={fw_le32(p+20),fw_le32(p+24),fw_le32(p+28),ri32(p+32),ri32(p+36),(uint8_t)(fw_le32(p+40)&1u)},.blank_reversal=(fw_le32(p+40)&0x100u)!=0};
+ uint32_t gain=fw_le32(p+12);
  if(c.kp_q16<0||c.kp_q16>JC_KP_MAX_Q16||c.kd_q16<0||c.kd_q16>JC_KD_MAX_Q16
     ||!c.torque_limit_q24||c.torque_limit_q24>JC_TORQUE_LIMIT_MAX_Q24
-    ||!gain||gain>(1u<<24)||(r32(p+40)&~0x101u)||!est32_config_valid(&c.est))return false;
+    ||!gain||gain>(1u<<24)||(fw_le32(p+40)&~0x101u)||!est32_config_valid(&c.est))return false;
  s->config=c;s->gain_q24=gain;s->token=token;s->epoch++;
  est32_init(&s->est);est32_init(&s->est_fast);s->a_fast_q16=0;s->v_lp_q16=0;s->history=0;s->flags=0;s->clock=0;s->configured=true;return true;
 }
@@ -94,23 +96,21 @@ bool joint_set_gains(joint_control *s,const uint8_t *p,uint16_t n){
  s->config.kp_q16=kp;s->config.kd_q16=kd;return true;
 }
 bool joint_set_comp(joint_control *s,const uint8_t *p,uint16_t n){
- if(!s||!p||n!=JC_COMP_BYTES||r32(p+36)!=JC_COMP_MAGIC)return false;
- jc_comp c={ri32(p),ri32(p+4),ri32(p+8),ri32(p+12),ri32(p+16),ri32(p+20),r32(p+24),ri32(p+28),r32(p+32)&0xffu,((r32(p+32)>>8)&1u)!=0};
- if(c.jfb_q24<0||c.jfb_q24>83886||c.afilt_shift>7u||(r32(p+32)>>9))return false;   /* jfb <= 5e-3 kg*m^2 */
+ if(!s||!p||n!=JC_COMP_BYTES||fw_le32(p+36)!=JC_COMP_MAGIC)return false;
+ jc_comp c={ri32(p),ri32(p+4),ri32(p+8),ri32(p+12),ri32(p+16),ri32(p+20),fw_le32(p+24),ri32(p+28),fw_le32(p+32)&0xffu,((fw_le32(p+32)>>8)&1u)!=0};
+ if(c.jfb_q24<0||c.jfb_q24>83886||c.afilt_shift>7u||(fw_le32(p+32)>>9))return false;   /* jfb <= 5e-3 kg*m^2 */
  /* bounds: c0<=0.1 Nm, c1<=1.0, b<=0.05 Nm*s/rad, ja<=0.01 kg*m^2, 0.01<=veps<=5 rad/s, boost<=0.3 Nm, <=40 ticks */
  if(c.c0_q24<0||c.c0_q24>1677722||c.c1_q16<0||c.c1_q16>65536||c.b_q16<0||c.b_q16>3277||c.ja_q24<0||c.ja_q24>167772
     ||((c.c0_q24||c.c1_q16)&&c.veps_q16<655)||c.veps_q16>327680||c.boost_q24<0||c.boost_q24>5033165||c.boost_ticks>40u)return false;
  s->comp=c;s->boost_left=0;return true;
 }
 bool joint_set_comp2(joint_control *s,const uint8_t *p,uint16_t n){
- if(!s||!p||n!=JC_COMP2_BYTES||r32(p+12)!=JC_COMP2_MAGIC)return false;
- jc_comp2 g={ri32(p),ri32(p+4),r32(p+8)};
- if(g.b_drop_q16<0||g.b_drop_q16>3277||g.vgate_q16<0||g.vgate_q16>327680||(g.flags&~1u))return false;
- s->comp2=g;return true;
+ if(!s||!p||n!=JC_COMP2_BYTES)return false;
+ return joint_apply_comp2(s,fw_le32(p),fw_le32(p+4),fw_le32(p+8),fw_le32(p+12));
 }
 bool joint_set_hpd(joint_control *s,const uint8_t *p,uint16_t n){
- if(!s||!p||n!=JC_HPD_BYTES||r32(p+8)!=JC_HPD_MAGIC)return false;
- jc_hpd h={ri32(p),r32(p+4)};
+ if(!s||!p||n!=JC_HPD_BYTES||fw_le32(p+8)!=JC_HPD_MAGIC)return false;
+ jc_hpd h={ri32(p),fw_le32(p+4)};
  if(h.kd_q16<0||h.kd_q16>65536||(h.kd_q16&&(h.shift<4u||h.shift>12u))||(!h.kd_q16&&h.shift>12u))return false;
  s->hpd=h;s->v_lp_q16=s->v_hat_q16;return true;   /* start with no high-pass transient */
 }

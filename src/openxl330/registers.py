@@ -16,7 +16,9 @@ Control-table addresses of the FW231 register map, all little-endian:
    320/48 RW  PD config (OFF only; read back 704/56)   328/8 W live gains {i32 Kp Q16 Nm/rad, i32 Kd Q16 Nm*s/rad}
    324/40 RW  live compensation (fast17: 336/340 gone) 640/64 R snapshot (word 4 commanded output torque Q24,
               word 13 bit 1 duty mode, bits 2-3 torque mode 0 PD / 1 compensated / 2 raw; decode_drive)
-   844/4  RW  baud: write 1000000/2000000/3000000 (also broadcast); read = bps | 1 while unconfirmed
+   844/4  RW  baud: write 1000000/2000000/3000000 (also broadcast); read = bps | 1 while unconfirmed. Release 18 (ABI 6)
+              takes the seven stock rates (BAUD_RATES: 9600 .. 4000000); an accepted write inside the start-up
+              window ends that window (the host has the rate)
    848    protections W 12 / R 16 (upper voltage limit 50..80 x 0.1 V, default 80; before fast17 50..70)
    1152/1 RW  upper-voltage protection (fast17): 1 (every boot) = trip at the 848 limit and warn above 7.0 V
               (status word 3 bit 0, clears at 6.8 V); 0 = neither (status word 3 bit 1); allowed while armed
@@ -36,8 +38,18 @@ Control-table addresses of the FW231 register map, all little-endian:
               only (any 0xFE-addressed 1144 is ignored), OFF only (7); size 5, magic/reserved/253/254 error 4. The record
               is in flash before the reply, which comes from the old ID; the new ID answers right after it (allow
               0.1 s: the first record after an install formats the page). R 1144/8 {u8 logged ID or 0xFF, u8 source
-              0 NV / 1 device block / 2 log, u16 records used, u16 records free, u16 0}. The effective ID is the
+              0 NV / 1 device block / 2 log, u16 records used, u16 records free, u8 page state (bit 0
+              formatted, bit 1 an ECC error seen), u8 WRP report (fast18: bit 7 reported, bit 0/1 = write-protection
+              area A/B covers the log page, so every 1144/1148 write answers 7; fast17 reads 0)}. The effective ID is the
               logged one, else the device block's, else the NV journal's
+   1148/8  W  save the start-up rate (fast18+, ABI 6, performance images): {'SET1', u8 kind 2, u8 stock code of the
+              CURRENT confirmed rate 0..6 or 0xFF (clear), u16 0}; OFF only (7), unicast or broadcast, in flash before the
+              reply; 7 also while a switch is unconfirmed or the start-up window is open; 4 bad magic/kind/padding or a
+              code that is not the current rate's. The logging images answer 7 (W) and 4 (R).
+              R 1148/4 {u8 saved code or 0xFF, u8 start-up code this power cycle, u8 source 0 default 1M (also a device
+              block that says 1M) / 1 device block / 2 log, u8 boot state 0 none / 1 waiting / 2 switched / 3 rescued}.
+              Start-up rate: log > device block > 1M; when it is not 1M the servo listens at 1 Mbaud for 200 ms first,
+              and only a PING to its ID or to 0xFE (or an accepted 844) keeps it there for the power cycle
    1136/8  R  loader digest (fast12+): {u32 CRC-32 (zlib) of 0x08000000..0x08003FFF, u32 bytes covered}; fast12
               computes it on request (about 13 ms), fast13 and later at boot. From fast12 on, A0 never returns bytes of that
               region
@@ -73,6 +85,15 @@ COMP = (324, 40)
 GAINS = 328
 BAUD = 844
 PROTECT = 848
+PROTECT_READ = (PROTECT, 16)                 # + the live I2t RMS current
+DAQ_DRAIN = 1536                           # logging images: read 32 B per record, oldest first, zero-filled once empty
+DAQ_DECIMATION = 840                       # logging images: 4 B, a record every 1..4 control ticks (OFF only)
+DAQ_COUNTERS = (108, 8)                    # status words: drops since ARM, records queued | period_us << 16
+DAQ_RECORD_BYTES, DAQ_RING_RECORDS = 32, 32
+DAQ_READS = 384 // DAQ_RECORD_BYTES        # records per read (the firmware's 384-byte read limit)
+DAQ_COLUMNS = ('t', 'position', 'reference', 'reference_velocity', 'velocity', 'acceleration', 'torque',
+               'duty_command', 'duty', 'flags')
+COMP_MAGIC = 0x31504D43                    # 'CMP1', the last word of a 324 write
 BUSDIAG = (1000, 64)
 DEVBLOCK = (1048, 32)
 TIMING = (1064, 32)
@@ -86,6 +107,8 @@ RELEASE_ID = (1120, 16)
 LOADER_DIGEST = (1136, 8)
 SET_ID = (1144, 8)                   # fast17+ (ABI 5): over-the-bus ID change, R: the ID log
 VOLTAGE_PROTECTION = 1152            # fast17 rev b: 1 B RW, 1 = upper-voltage trip + >7 V warning on (boot), 0 = off
+SETTINGS = 1148                      # fast18+ (ABI 6): write 8 B, save the start-up rate (encode_save_baud)
+SETTINGS_READ = (SETTINGS, 4)        # the saved rate, the start-up rate and the start-up window (decode_baud_settings)
 
 # --- constants ----------------------------------------------------------------------------------------------
 COUNTS_PER_REV = 4096
@@ -119,6 +142,15 @@ SET_ID_REPLY_S = 0.1                 # the 1144 reply can wait for a page format
 SET_ID_QUIET_S = 0.1                 # bus quiet after a 1144 write: a log-page erase stalls the CPU, and other
                                      # traffic meanwhile can overrun the servo's RX ring (firmware session)
 ID_SOURCES = ('nv', 'devcfg', 'log')
+# fast18 (ABI 6): the seven rates 844 takes, index = the stock XL330 baud code (control table address 8, read 1148,
+# read 1000 bits 18-20, the device block). Earlier releases take 1M, 2M and 3M only.
+BAUD_RATES = (9600, 57_600, 115_200, 1_000_000, 2_000_000, 3_000_000, 4_000_000)
+RATE_CODES = {bps: code for code, bps in enumerate(BAUD_RATES)}
+SAVE_BAUD_MAGIC = b'SET1'
+SAVE_BAUD_KIND = 2
+BAUD_SOURCES = ('default', 'devcfg', 'log')       # read 1148 byte 2: 'default' = 1M (also a device block saying 1M)
+BOOT_STATES = ('none', 'waiting', 'switched', 'rescued')
+RESCUE_WINDOW_S = 0.2                             # fast18: the 1 Mbaud start-up window (1.5 s before)
 
 RESET_REASONS = {0: 'none', 1: 'stall', 2: 'fault', 3: 'DMA', 4: 'watchdog', 5: 'host reboot', 6: 'software',
                  7: 'reset pin', 8: 'power-on'}
@@ -137,17 +169,24 @@ DEVCFG_BYTES = 32
 DEVCFG_MAGIC = b'XLDC'
 
 
-def parse_devcfg(block):
-    """Mirror of firmware bus_devcfg_resolve: returns dict(state, id, label, boot_baud)."""
+def rate_text(bps):
+    """'1 Mbaud', '57600 baud'."""
+    return f'{bps // 1_000_000} Mbaud' if bps % 1_000_000 == 0 else f'{bps} baud'
+
+
+def parse_devcfg(block, all_rates=False):
+    """Mirror of firmware bus_devcfg_resolve: returns dict(state, id, label, boot_baud). all_rates=True: the fast18 rules,
+    start-up codes 0..6 (BAUD_RATES); before fast18 only 3..5 (or 0xFF), and any other code makes the block invalid."""
     if len(block) != DEVCFG_BYTES or block[:4] != DEVCFG_MAGIC:
         return dict(state='absent', id=None, label='', boot_baud=1000000)
-    ok = (block[4] == 1 and (block[6] == 0xFF or 3 <= block[6] <= 5) and block[7] == 0xFF and block[30:] == b'\xff\xff'
+    codes = range(len(BAUD_RATES)) if all_rates else range(3, 6)
+    ok = (block[4] == 1 and (block[6] == 0xFF or block[6] in codes) and block[7] == 0xFF and block[30:] == b'\xff\xff'
           and struct.unpack_from('<H', block, 28)[0] == framing.crc16(block[:28])
           and (block[5] <= 252 or block[5] == 0xFF))
     if not ok:
         return dict(state='invalid', id=None, label='', boot_baud=1000000)
     label = block[8:28].rstrip(b'\0').decode('ascii', 'replace')
-    boot = {5: 3000000, 4: 2000000}.get(block[6], 1000000)
+    boot = BAUD_RATES[block[6]] if block[6] != 0xFF else 1000000
     return dict(state='default' if block[5] == 0xFF else 'override', id=None if block[5] == 0xFF else block[5],
                 label=label, boot_baud=boot)
 
@@ -222,7 +261,11 @@ def decode_busdiag(raw):
     """Read 1000/64: bus diagnostics."""
     v = struct.unpack('<16I', raw)
     abi = v[0] >> 24
-    boot = {3: 1000000, 4: 2000000, 5: 3000000}.get((v[0] >> 18) & 7, 1000000) if abi >= 2 else 1000000
+    code = (v[0] >> 18) & 7
+    if abi >= 6:                                  # fast18: codes 0..6 (BAUD_RATES)
+        boot = BAUD_RATES[code] if code < len(BAUD_RATES) else 1000000
+    else:
+        boot = {3: 1000000, 4: 2000000, 5: 3000000}.get(code, 1000000) if abi >= 2 else 1000000
     boot_state = ('none', 'waiting', 'switched', 'rescued')[(v[0] >> 21) & 3] if abi >= 2 else 'none'
     return dict(id=v[0] & 0xFF, nv_id=(v[0] >> 8) & 0xFF,
                 devcfg_state=('default', 'override', 'invalid', 'absent')[(v[0] >> 16) & 3],
@@ -301,10 +344,43 @@ def encode_set_id(new_id):
 
 def decode_id_log(raw):
     """Read 1144/8: dict(log_id (None when no ID is logged), source of the effective ID 'nv' / 'devcfg' / 'log',
-    used, free records)."""
-    log_id, source, used, free, _ = struct.unpack('<BBHHH', raw)
+    used, free records (the page is shared with the saved rate from fast18), formatted (the page has its header),
+    ecc_seen, log_writable (fast18's WRP report: True = the page can be written; False = an option-byte write
+    protection covers it, so every 1144/1148 write answers 7; None = not reported, fast17), wrp_areas (the protection
+    areas that cover it: 'A', 'B'))."""
+    log_id, source, used, free, page, wrp = struct.unpack('<BBHHBB', raw)
+    areas = tuple(name for bit, name in ((1, 'A'), (2, 'B')) if wrp & bit) if wrp & 0x80 else ()
     return dict(log_id=None if log_id == SET_ID_DROP else log_id,
-                source=ID_SOURCES[source] if source < len(ID_SOURCES) else f'code {source}', used=used, free=free)
+                source=ID_SOURCES[source] if source < len(ID_SOURCES) else f'code {source}', used=used, free=free,
+                formatted=bool(page & 1), ecc_seen=bool(page & 2),
+                log_writable=(not areas) if wrp & 0x80 else None, wrp_areas=areas)
+
+
+def encode_save_baud(bps):
+    """Write 1148/8 (fast18+): save `bps` as the start-up rate, or clear it with None. The servo accepts only its
+    current, confirmed rate (switch with 844 first, then save)."""
+    if bps is None:
+        code = 0xFF
+    elif type(bps) is int and bps in RATE_CODES:
+        code = RATE_CODES[bps]
+    else:
+        raise InvalidArgument(f'baud {bps!r}: use one of {", ".join(map(str, BAUD_RATES))} (an integer), or None to '
+                              f'clear the saved rate')
+    return SAVE_BAUD_MAGIC + bytes([SAVE_BAUD_KIND, code, 0, 0])
+
+
+def decode_baud_settings(raw):
+    """Read 1148/4 (fast18+): dict(saved = the saved start-up rate or None, startup = the rate this power cycle started
+    at, source = where that came from: 'log' (a saved rate), 'devcfg' (the device block) or 'default' (1 Mbaud; also a
+    device block that says 1M), boot_state = the 1 Mbaud start-up window: 'none' (start-up rate 1M), 'waiting' (open),
+    'switched' (closed, now at the start-up rate) or 'rescued' (a PING or an 844 kept 1M / set the rate))."""
+    saved, startup, source, state = struct.unpack('<4B', raw)
+
+    def rate(code):
+        return BAUD_RATES[code] if code < len(BAUD_RATES) else None
+    return dict(saved=rate(saved), startup=rate(startup) or 1_000_000,
+                source=BAUD_SOURCES[source] if source < len(BAUD_SOURCES) else f'code {source}',
+                boot_state=BOOT_STATES[state] if state < len(BOOT_STATES) else f'code {state}')
 
 
 def decode_lease(raw):
@@ -347,6 +423,63 @@ def _pack(what, fmt, *values):
         return struct.pack(fmt, *values)
     except struct.error as e:
         raise InvalidArgument(f'{what} value out of range ({e}): check the arguments') from None
+
+
+def encode_protections(current_ma, temperature_c, vmax_dv):
+    """Write 848/12 (OFF only): I2t RMS current limit mA (0 = off, <= 100000), temperature limit degrees C (20..100),
+    upper supply-voltage limit in 0.1 V (50..80; 50..70 before release 17)."""
+    return _pack('protections', '<3I', current_ma, temperature_c, vmax_dv)
+
+
+def decode_protections(raw):
+    """Read 848/16: the three limits as written (encode_protections) and the live I2t RMS current estimate, mA."""
+    current_ma, temperature_c, vmax_dv, rms_ma = struct.unpack_from('<4I', raw)
+    return dict(current_ma=current_ma, temperature_c=temperature_c, vmax_dv=vmax_dv, rms_ma=rms_ma)
+
+
+def encode_comp(words):
+    """Write 324/40: the nine compensation words (c0 Q24, c1 Q16, b Q16, ja Q24, veps Q16, boost Q24, boost ticks,
+    jfb Q24, afilt_shift | fast_accel << 8) and the CMP1 magic. The firmware checks the bounds (error 4)."""
+    return _pack('compensation', '<9iI', *words, COMP_MAGIC)
+
+
+def decode_comp(raw):
+    """Read 324/40: (the nine words encode_comp writes, the compensation torque added at the last tick in N*m Q24)."""
+    *words, torque_q24 = struct.unpack_from('<10i', raw)
+    words[6] &= 0xFFFFFFFF
+    words[8] &= 0xFFFFFFFF
+    return tuple(words), torque_q24
+
+
+def decode_daq_record(raw):
+    """One 32-byte DAQ record (app.c app_record), or None for the all-zero fill after the last queued one: t_us (the
+    tick's microsecond clock, wraps every 2^32 us), counts (position), qd_q16 / vd_q16 (the reference position, rad Q16
+    in the firmware's counts frame, and velocity, rad/s Q16), v_hat_q16 (estimated velocity), torque_q24 (the requested
+    output torque, N*m Q24), command / actual (duty, -480..480), a_hat_q4 (estimated acceleration, rad/s^2 Q4) and
+    flags (controller bits: 1 quantized, 2 saturated, 4 blanked, 8 limited, 16 driver reject, 32 observation reject,
+    64 resync; 0x4000 encoder coast; 0x8000 a fault was latched)."""
+    if not any(raw):
+        return None
+    t, counts, qd, vd, v_hat, torque, command, actual, a_hat, flags = struct.unpack('<Ii4ihhhH', raw)
+    return dict(t_us=t, counts=counts, qd_q16=qd, vd_q16=vd, v_hat_q16=v_hat, torque_q24=torque, command=command,
+                actual=actual, a_hat_q4=a_hat, flags=flags)
+
+
+def decode_daq_counters(raw):
+    """Status words 108 and 112: drops since the last ARM, records queued, the control period in us."""
+    drops, word = struct.unpack_from('<2I', raw)
+    return dict(drops=drops, queued=word & 0xFFFF, period_us=word >> 16)
+
+
+PD_CONFIG_WORDS = ('token', 'epoch', 'configured', 'kp_q16', 'kd_q16', 'gain_q24', 'torque_limit_q24', 'est_k0',
+                   'est_k1', 'est_k2', 'deadzone_q20', 'resync_q20', 'lead_ticks', 'nominal_q24')
+
+
+def decode_pd_config(raw):
+    """Read 704/56: the PD configuration as the firmware holds it. kp_q16/kd_q16 are the live gains (328 replaces
+    them); configured is 0 until the first accepted 320 write after power-up."""
+    words = struct.unpack_from('<3I2i2I3I2i1Ii', raw)
+    return dict(zip(PD_CONFIG_WORDS, words))
 
 
 def encode_target(counts, duration_ticks, profile):

@@ -1,0 +1,79 @@
+name: Release gate
+
+# Blocks merges and releases that would publish private, personal, third-party, secret or internal material.
+# Vendored copy of the release gate: tools/release_gate.py + tools/release-gate.toml (generic patterns only).
+# Private inputs come from repository secrets and are written to $RUNNER_TEMP, never to the workspace or the log:
+#   OPENXL330_CODEC_DIGESTS     codec-digest list (already used by publish.yml)
+#   RELEASE_GATE_TERMS          private terms (names, serials, third-party names), TSV
+#   RELEASE_GATE_FINGERPRINTS   sampled fingerprints of private binaries and code (fingerprints-ci.txt, < 48 KB)
+# Pull requests from forks get no secrets: they run the public detectors only (the report says so). Everything else
+# requires all three inputs.
+# NOTE: a push is already public when this runs. The pre-push hook (tools/pre-push) is the gate that prevents a leak;
+# this job stops a merge (make it a required status check on main) and a release (publish.yml calls it).
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Release gate (tree, history, distributions)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Private inputs (from secrets, never printed)
+        shell: bash
+        env:
+          CODEC_DIGESTS: ${{ secrets.OPENXL330_CODEC_DIGESTS }}
+          GATE_TERMS: ${{ secrets.RELEASE_GATE_TERMS }}
+          GATE_FINGERPRINTS: ${{ secrets.RELEASE_GATE_FINGERPRINTS }}
+          FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          umask 077
+          d="$RUNNER_TEMP/release-gate"
+          mkdir -p "$d"
+          printf '%s\n' "$CODEC_DIGESTS" > "$d/codec-digests.txt"
+          printf '%s\n' "$GATE_TERMS" > "$d/terms.tsv"
+          printf '%s\n' "$GATE_FINGERPRINTS" > "$d/fingerprints.txt"
+          echo "RELEASE_GATE_PRIVATE_DIR=$d" >> "$GITHUB_ENV"
+          if [ "$FORK_PR" = "true" ]; then echo "GATE_REQUIRE=" >> "$GITHUB_ENV"; else echo "GATE_REQUIRE=--require-private" >> "$GITHUB_ENV"; fi
+      - name: Build distributions
+        run: |
+          python -m pip install build "hatchling>=1.27"
+          python -m build --no-isolation --outdir "$RUNNER_TEMP/dist"
+      - name: Scan
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=(--base HEAD)                                     # workflow_call / dispatch: tree + distributions
+          if [ "$EVENT" = "pull_request" ]; then base=(--base "origin/$BASE_REF"); fi
+          if [ "$EVENT" = "push" ]; then
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+              base=(--base "$BEFORE")
+            else
+              base=(--full-history)
+            fi
+          fi
+          dists=()
+          for f in "$RUNNER_TEMP"/dist/*; do dists+=(--dist "$f"); done
+          python tools/release_gate.py scan --config tools/release-gate.toml --repo . --ref HEAD "${base[@]}" \
+            "${dists[@]}" $GATE_REQUIRE --report "$RUNNER_TEMP/release-gate.md"
+      - name: Report
+        if: always()
+        shell: bash
+        run: |
+          if [ -f "$RUNNER_TEMP/release-gate.md" ]; then cat "$RUNNER_TEMP/release-gate.md" >> "$GITHUB_STEP_SUMMARY"; fi

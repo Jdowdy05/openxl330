@@ -94,7 +94,7 @@ void platform_uart_set_rto(uint32_t bits);
 bool platform_uart_tx_irq(const uint8_t *data, uint16_t size);
 bool platform_uart_transmit_if_quiet(const uint8_t *data, uint16_t size, bool *deferred);
 bool platform_uart_tx_idle(void);
-bool platform_uart_set_baud(uint32_t bps); /* FW231: 1000000, 2000000 or 3000000 only */
+bool platform_uart_set_baud(uint32_t bps); /* fast18: 9600, 57600, 115200, 1M, 2M, 3M or 4M; false otherwise */
 uint32_t platform_uart_pending_faults(void); /* raw PE/FE/NE/ORE */
 uint32_t platform_uart_faults(void); /* sticky DIAGNOSTIC: overflow1, hardware2, TX4, DMA TE 0x10; raw PE/FE/NE/ORE in bits8..11 */
 uint32_t platform_uart_fatal(void);  /* FW231: only the DMA transfer error (0x10) is fatal */

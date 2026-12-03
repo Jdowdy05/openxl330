@@ -22,21 +22,22 @@ from pathlib import Path
 
 from . import adapters, images, models
 from .calibration import Calibration
-from .errors import (PROTOCOL_ERRORS, AdapterError, AdapterWarning, Error, InvalidArgument, NoReply, NoServosFound,
-                     PortBusy, Refused, Rejected, UnsupportedServo)
+from .errors import (PROTOCOL_ERRORS, AdapterError, AdapterWarning, BusUncertain, Error, InvalidArgument, NoReply, NoServosFound,
+                     NotSupported, PortBusy, Refused, Rejected, UnsupportedServo)
 from .group import Group
 from .install import update_command
-from .registers import (BAUD, BUSDIAG, SET_ID, DEVBLOCK, FW231_MARKER, LAST_RESET, MARKER, MIN_ABI, RELEASE_ID,
-                        decode_release_id, parse_devcfg)
-from .servo import Servo, ids_text
-from .wire import APP_BAUD, SYNC_WRITE_SETTLE_S, Wire, WireLog
+from .registers import (BAUD, BAUD_RATES, BUSDIAG, SET_ID, SETTINGS_READ, DEVBLOCK, FW231_MARKER, LAST_RESET, MARKER,
+                        MIN_ABI, RELEASE_ID, decode_release_id, parse_devcfg, rate_text)
+from .servo import Servo, ids_text, save_preflight, save_rate
+from .wire import APP_BAUD, PING_REPLY_BYTES, PING_SLOT_S, SYNC_WRITE_SETTLE_S, Wire, WireLog
 
-MAX_ABI = 5                                     # the newest register map this version knows
+MAX_ABI = 6                                     # the newest register map this version knows (fast18)
 FW231 = 231
 MODEL_NAMES = {**{m.number: m.name for m in models.MODELS.values()}, 1060: 'XL430-W250'}
-BUS_BAUDS = (1_000_000, 2_000_000, 3_000_000)   # what set_baud() can switch FW231 servos to
-# scan(all_bauds=True), current baud first. Not 9600: a ping reply there outlasts the 3 ms ID slot, so replies collide.
-SCAN_BAUDS = (1_000_000, 2_000_000, 3_000_000, 57_600, 115_200)
+BUS_BAUDS = (1_000_000, 2_000_000, 3_000_000)   # the rates every FW231 release takes (release 18+: BAUD_RATES)
+# scan(all_bauds=True): the seven rates FW231 runs at (release 18), current baud first, 9600 last (a ping reply there
+# outlasts the 3 ms ID slot, so a collision is followed by unicast pings: Wire.census).
+SCAN_BAUDS = (1_000_000, 2_000_000, 3_000_000, 4_000_000, 57_600, 115_200, 9600)
 CONFIRM_WAIT = 2.2                              # s: a servo that missed the switch reverts after 2 s
 PORT_TIMEOUT = 0.002
 
@@ -45,7 +46,10 @@ PORT_TIMEOUT = 0.002
 class ServoInfo:
     """What a servo is. model: 'XL330-M288' (or 'model N'); firmware: 'FW231', 'stock V52' or 'unknown'; supported:
     usable through servo()/group(); features: any of 'motion', 'fast_sync_read', 'last_reset', 'release_id',
-    'torque_command' (release 16+ / ABI 4: Servo.set_torque), 'set_id' (release 17+ with ABI 5: Servo.set_id); release:
+    'torque_command' (release 16+ / ABI 4: Servo.set_torque), 'set_id' (release 17+ with ABI 5: Servo.set_id), 'daq'
+    (a logging image: Servo.daq, Servo.daq_drain), 'seven_rates' (release 18+ with ABI 6: 9600, 57600, 115200 and
+    4 Mbaud besides 1, 2 and 3 Mbaud), 'saved_baud' (release 18+ performance images: a saved start-up rate,
+    Bus.set_baud(save=True), Servo.save_baud, Servo.baud_settings); release:
     a bundled release's name, 'FW231 release N', 'FW231 (release 11)', 'FW231 (release 10 or older)', or None
     (not FW231); label: the device-block label an earlier tool may have written (normally ''); baud: where it
     answered. abi: reported register-map version when the openxl330 marker and ABI header were readable. beta: a model
@@ -62,8 +66,7 @@ class ServoInfo:
     beta: bool = False
 
 
-def _baud_text(bps):
-    return f'{bps // 1_000_000} Mbaud' if bps % 1_000_000 == 0 else f'{bps} baud'
+_baud_text = rate_text
 
 
 def _model_name(model):
@@ -194,16 +197,34 @@ class Bus:
             raise
 
     @classmethod
-    def simulated(cls, n: int = 3, *, calibration=None) -> Bus:
+    def simulated(cls, n: int = 3, *, calibration=None, latency=None, stock=(), variant='performance') -> Bus:
         """A Bus on a simulated bus of `n` servos running the bundled default release at IDs 1..n (no hardware).
+        IDs listed in `stock` run ROBOTIS stock firmware instead (an XL330-M288 on V53, at the factory 57600 baud),
+        for install and flash-all flows: bus.scan(all_bauds=True) finds them, install.from_stock(bus.wire, ...)
+        installs one. variant='logging' runs the bundled logging image instead (the DAQ ring: Servo.daq, a 32-record
+        ring that really overflows and counts drops when it is not drained in time). bus.port.servo(id) returns a
+        simulated servo, for fault injection (SimServo.inject).
         Its clock follows real time, so time.sleep between commands lets the simulated servos move. calibration=None
-        gives an in-memory Calibration (no file is read or written)."""
+        gives an in-memory Calibration (no file is read or written). latency=None (default) answers at once;
+        'buslinker' (~1.5 ms), 'u2d2' (~16 ms, the macOS FTDI latency timer) or a number of seconds makes every
+        exchange that gets a reply take that long in wall time, plus the wire time at the current baud."""
         if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 252:
             raise InvalidArgument(f'simulated bus of {n!r} servos: use 1..252')
+        try:
+            stock_ids = list(stock)
+        except TypeError:
+            stock_ids = None
+        if (stock_ids is None or any(isinstance(i, bool) or not isinstance(i, int) or not 1 <= i <= n
+                                     for i in stock_ids) or len(set(stock_ids)) != len(stock_ids)):
+            raise InvalidArgument(f'stock={stock!r}: list distinct IDs among the simulated servos 1..{n}')
+        if variant not in ('performance', 'logging'):
+            raise InvalidArgument(f"variant {variant!r}: use 'performance' or 'logging'")
         from . import sim
-        program = images.bundled(images.DEFAULT_RELEASE).packaged().raw
-        servos = [sim.SimServo(i, mode='app', program=program, seed=i) for i in range(1, n + 1)]
-        return cls(sim.SimPort(servos, sim.SimClock()),
+        program = images.bundled(images.release_for(1200, variant)).packaged().raw
+        servos = [sim.stock_servo(i, seed=i) if i in stock_ids else sim.SimServo(i, mode='app', program=program, seed=i)
+                  for i in range(1, n + 1)]
+        port = sim.SimPort(servos, sim.SimClock(), latency=latency)
+        return cls(port,
                    calibration=calibration if calibration is not None else Calibration())
 
     @staticmethod
@@ -273,8 +294,10 @@ class Bus:
     # ------------------------------------------------------------ finding and identifying servos
     def scan(self, all_bauds: bool = False) -> list:
         """[ServoInfo] of every servo answering a broadcast ping at the current baud (all 253 ID slots), each
-        identified. Nothing found: NoServosFound, which suggests all_bauds=True. all_bauds=True also tries
-        1M, 2M, 3M, 57600 and 115200 baud (about 0.8 s each), then returns the host to its baud."""
+        identified. Nothing found: NoServosFound, which suggests all_bauds=True. all_bauds=True also tries the other
+        rates of the seven FW231 runs at (1M, 2M, 3M, 4M, 57600, 115200 and 9600 baud; about 0.8 s each, up to 15 s more
+        at 9600 when replies collide there), then returns the host to its baud. A rate the adapter refuses is skipped
+        with an AdapterWarning."""
         if not isinstance(all_bauds, bool):
             raise InvalidArgument(f'all_bauds must be True or False, not {all_bauds!r}')
         here = self.port.baudrate
@@ -285,10 +308,12 @@ class Bus:
                                     f'--all-bauds` in case they run at another baud, and check power and wiring')
             return found
         bauds = [here] + [b for b in SCAN_BAUDS if b != here]
-        found = []
+        found, skipped = [], []
         try:
             for bps in bauds:
-                self._wire.set_baud(bps)
+                if not self._host_baud(bps, here):
+                    skipped.append(bps)
+                    continue
                 found += self._scan_here()
         except BaseException:
             try:                                             # back to where it was; this never hides the error
@@ -297,15 +322,24 @@ class Bus:
                 pass
             raise
         self._wire.set_baud(here)
+        if skipped:
+            warnings.warn(f'the adapter on {getattr(self.port, "port", None) or "this port"} refused '
+                          f'{" and ".join(map(str, skipped))} baud, so scan(all_bauds=True) skipped '
+                          f'{"it" if len(skipped) == 1 else "them"}', AdapterWarning, stacklevel=2)
         if not found:
             raise NoServosFound(f'no servos answered at any baud ({", ".join(_baud_text(b) for b in bauds)}): check '
                                 f'that they are powered (the adapter alone does not power them) and wired, and that '
                                 f'this is the right port')
         return found
 
+    def _host_baud(self, bps, here):
+        """Move the host to `bps`: False when the adapter refuses that rate (the host is back at `here`, the Wire not
+        latched). A refusal while the Wire was already latched is not the adapter's: it raises."""
+        return self._wire.try_baud(bps)
+
     def _scan_here(self):
         baud, out = self.port.baudrate, []
-        found = self._wire.scan(252)
+        found = self._wire.census(252)
         self._invalidate_identities(baud)
         for servo_id in sorted(found):
             self._probed[(baud, servo_id)] = self._identify(servo_id, found[servo_id])
@@ -382,6 +416,12 @@ class Bus:
                 features.add('torque_command')
             if rid['number'] >= 17 and abi >= 5 and self._optional(servo_id, SET_ID) is not None:
                 features.add('set_id')                   # logging builds report ABI 5 without the ID log
+            if rid['number'] >= 18 and abi >= 6:
+                features.add('seven_rates')
+                if self._optional(servo_id, SETTINGS_READ) is not None:
+                    features.add('saved_baud')           # the logging builds have no settings log (read 1148: 4)
+            if rid['variant'].endswith('-log'):
+                features.add('daq')                      # the logging images: DAQ ring (read 1536, write 840)
             release = _release_name(rid)
         elif self._optional(servo_id, LAST_RESET) is not None:
             features.add('last_reset')
@@ -460,23 +500,35 @@ class Bus:
             raise UnsupportedServo('; '.join(refusals))
         return Group(self, [infos[i] for i in ids], off_on_exit)
 
-    def set_baud(self, bps: int, ids=None) -> dict:
-        """Switch FW231 servos and the host to `bps` (1, 2 or 3 Mbaud).
+    def set_baud(self, bps: int, ids=None, *, save: bool = False) -> dict:
+        """Switch FW231 servos and the host to `bps`; save=True also keeps it as their start-up rate.
 
-        Every source responder must be supported (UnsupportedServo otherwise) and its ID unused at the destination
-        (Refused otherwise) before the broadcast write.
-        `ids` controls which source IDs are confirmed and reported (default: all source responders). Returns
-        dict(baud, confirmed, missing, previous). If nothing answers at the source, no write or baud change occurs.
-        After a write the host stays at the new baud. An unconfirmed servo may be at either baud."""
-        if isinstance(bps, bool) or not isinstance(bps, int) or bps not in BUS_BAUDS:
-            raise InvalidArgument(f'baud {bps!r}: FW231 runs at 1000000, 2000000 or 3000000 (an integer)')
+        bps: 1, 2 or 3 Mbaud on every release; release 18+ (feature 'seven_rates') also 9600, 57600, 115200 and
+        4 Mbaud. Before the broadcast write, every source responder must be supported (UnsupportedServo) and able to run
+        `bps` (NotSupported), and its ID unused at `bps` (Refused: the firmware cannot see servos at other rates, so
+        this is the check that keeps a mixed bus free of collisions). With save=True every servo in `ids` must also
+        have the settings log (feature 'saved_baud', NotSupported), be OFF and have a writable log page (Refused), all
+        checked before anything is written; after the switch each confirmed one saves the rate (write 1148, read back).
+        It then starts at `bps` after a power cycle, listening at 1 Mbaud for its first 200 ms: a PING to it there
+        keeps it at 1 Mbaud for that power cycle (the rescue; Servo.clear_saved_baud drops the rate).
+        A source servo still inside that window is rescued by the census ping this call sends first.
+        `ids` controls which source IDs are confirmed, saved and reported (default: all source responders). Returns
+        dict(baud, confirmed, missing, previous, saved, unsaved); unsaved maps an ID whose save failed to why (its
+        switch stands). If nothing answers at the source, no write or baud change occurs. After a write the host stays
+        at the new baud. An unconfirmed servo may be at either baud."""
+        if isinstance(bps, bool) or not isinstance(bps, int) or bps not in BAUD_RATES:
+            raise InvalidArgument(f'baud {bps!r}: FW231 runs at {", ".join(map(str, BAUD_RATES))} (an integer; releases '
+                                  f'before 18 at 1000000, 2000000 or 3000000 only)')
+        if not isinstance(save, bool):
+            raise InvalidArgument(f'save must be True or False, not {save!r}')
         wire, old = self._wire, self.port.baudrate
         expected = _check_ids(ids) if ids is not None else None
-        census = wire.scan(252)
+        census = wire.census(252)                        # a broadcast PING: it also rescues a servo in its window
         self._invalidate_identities(old)
         expected = sorted(census) if expected is None else expected
+        result = dict(baud=old, confirmed=[], missing=expected, previous=old, saved=[], unsaved={})
         if not census:
-            return dict(baud=old, confirmed=[], missing=expected, previous=old)
+            return result
         source = {}
         for servo_id in sorted(census):
             info, refusal = self._identify(servo_id, census[servo_id])
@@ -484,12 +536,23 @@ class Bus:
             if refusal:
                 raise UnsupportedServo(f'baud change refused before writing: {refusal}')
             source[servo_id] = info
+        older = [i for i, info in source.items() if bps not in BUS_BAUDS and 'seven_rates' not in info.features]
+        if older:
+            raise NotSupported(f'baud change refused before writing: {ids_text(older)} run{"s" if len(older) == 1 else ""} '
+                               f'a release that switches between 1, 2 and 3 Mbaud only (release 18 and later also run '
+                               f'at {_baud_text(bps)}): update with `{update_command(wire, older[0])}`. Nothing was '
+                               f'written')
+        to_save = [i for i in expected if i in source] if save else []
+        if to_save:
+            save_preflight(wire, source, to_save)
         if bps == old:
-            return dict(baud=bps, confirmed=[i for i in expected if i in source],
-                        missing=[i for i in expected if i not in source], previous=old)
+            result.update(baud=bps, confirmed=[i for i in expected if i in source],
+                          missing=[i for i in expected if i not in source])
+            self._save_all(wire, bps, to_save, result)
+            return result
         try:
             wire.set_baud(bps)
-            destination = wire.scan(252)
+            destination = wire.census(252)
         except BaseException:
             try:
                 wire.restore_baud(old)
@@ -509,7 +572,7 @@ class Bus:
         wire.write_broadcast(BAUD, struct.pack('<I', bps))
         wire.sleep(0.005)
         wire.set_baud(bps)
-        found = wire.scan(252)
+        found = self._answering(wire, [i for i in expected if i in source])
         confirmed, missing = [], []
         for servo_id in expected:
             if servo_id in source and servo_id in found and not found[servo_id].get('error'):
@@ -525,7 +588,36 @@ class Bus:
             wire.sleep(CONFIRM_WAIT)
         for servo_id in confirmed:
             self._probed[(bps, servo_id)] = (dataclasses.replace(source[servo_id], baud=bps), None)
-        return dict(baud=bps, confirmed=confirmed, missing=missing, previous=old)
+        result.update(baud=bps, confirmed=confirmed, missing=missing)
+        self._save_all(wire, bps, [i for i in to_save if i in confirmed], result)
+        return result
+
+    @staticmethod
+    def _answering(wire, ids):
+        """After a switch: who answers at the new rate. Any valid frame there confirms every servo that hears it. Where
+        ping slots overlap (9600) each ID gets a unicast ping instead of a broadcast."""
+        if wire._wire_s(PING_REPLY_BYTES) <= PING_SLOT_S:
+            return wire.scan(252)
+        found = {}
+        for servo_id in ids:
+            try:
+                found[servo_id] = wire.ping(servo_id)
+            except NoReply:
+                pass
+            except Rejected as e:
+                found[servo_id] = dict(error=e.error)
+        return found
+
+    @staticmethod
+    def _save_all(wire, bps, ids, result):
+        for servo_id in ids:
+            try:
+                save_rate(wire, servo_id, bps)
+                result['saved'].append(servo_id)
+            except (NoReply, Rejected, Error) as e:
+                if wire.uncertain:
+                    raise
+                result['unsaved'][servo_id] = str(e)
 
     # ------------------------------------------------------------ low level (generic Protocol 2.0, raw bytes)
     def ping(self, servo_id, timeout=0.1) -> dict:

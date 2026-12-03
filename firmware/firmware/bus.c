@@ -1,32 +1,52 @@
 #include "bus.h"
 
-bool bus_baud_supported(uint32_t bps) { return bps == 1000000u || bps == 2000000u || bps == 3000000u; }
+/* fast18 (v1.1 Stage 6): the stock XL330 rate set, index = the stock baud code (EEPROM address 8). byte_ns: 10 bits per
+ * byte (3M is really 64 MHz * 2 / 43 = 2.977 Mbaud, 3.36 us/byte); idle_us: 3 byte times, at least 20 us (a table: no divide
+ * in the main loop). */
+static const struct { uint32_t bps, byte_ns; uint16_t idle_us; } rates[7] = {
+    {9600u, 1041667u, 3125u}, {57600u, 173611u, 521u}, {115200u, 86806u, 261u}, {1000000u, 10000u, 30u},
+    {2000000u, 5000u, 20u}, {3000000u, 3360u, 20u}, {4000000u, 2500u, 20u}};
 
-/* 10 bits per byte. 3 Mbaud is really 64 MHz * 2 / 43 = 2.977 Mbaud (3.36 us/byte). */
+uint8_t bus_baud_code(uint32_t bps)
+{
+    for (uint8_t c = 0; c < 7u; c++) if (rates[c].bps == bps) return c;
+    return 0xffu;
+}
+
+uint32_t bus_baud_bps(uint8_t code) { return code < 7u ? rates[code].bps : 0u; }
+
+bool bus_baud_supported(uint32_t bps) { return bus_baud_code(bps) != 0xffu; }
+
 uint32_t bus_byte_ns(uint32_t bps)
 {
-    if (bps == 1000000u) return 10000u;
-    if (bps == 2000000u) return 5000u;
-    if (bps == 3000000u) return 3360u;
-    return 0u;
+    uint8_t c = bus_baud_code(bps);
+    return c < 7u ? rates[c].byte_ns : 0u;
 }
 
 uint32_t bus_wire_us(uint32_t bytes, uint32_t bps)
 {
-    /* FW231 fast9: 32-bit (flash; the 64-bit divide of this rounding cost ~30 B). A byte takes <= 10 us, so up to
-     * 400000 bytes fit; more saturates (a prior_bytes that large never occurs: 252 rows x 640 B = 161280). */
-    if (bytes > 400000u) return UINT32_MAX;
-    return (bytes * bus_byte_ns(bps) + 999u) / 1000u;
+    /* 32-bit (flash; FW231 fast9). fast18: saturates wherever bytes * byte_ns would overflow (at 9600 past 4123 bytes,
+     * 4.3 s of wire; a fallback deadline that large then never fires early). */
+    uint32_t ns = bus_byte_ns(bps);
+    if (bytes > (UINT32_MAX - 999u) / (ns ? ns : 1u)) return UINT32_MAX;
+    return (bytes * ns + 999u) / 1000u;
 }
 
 uint32_t bus_idle_us(uint32_t bps)
 {
-    return bps == 1000000u ? 30u : 20u;   /* 3 byte times, at least 20 us (constant: no divide in the main loop) */
+    uint8_t c = bus_baud_code(bps);
+    return c < 7u ? rates[c].idle_us : 20u;
 }
 
-uint8_t bus_baud_index(uint32_t bps)
+/* A partial frame is dropped after this long without a byte (the Protocol 2.0 inter-byte limit): 3 ms, and 5 ms at 9600,
+ * where one byte takes 1.04 ms. */
+uint32_t bus_frame_gap_us(uint32_t bps) { return bps == 9600u ? 5000u : 3000u; }
+
+/* Receiver-timeout bits for a gap: ceil(gap_us * bps / 1e6), at least 1 (every rate is a multiple of 100). */
+uint32_t bus_rto_bits(uint32_t gap_us, uint32_t bps)
 {
-    return bps == 3000000u ? 5u : bps == 2000000u ? 4u : 3u;
+    uint32_t bits = (gap_us * (bps / 100u) + 9999u) / 10000u;
+    return bits ? bits : 1u;
 }
 
 void bus_reply_init(bus_reply *b) { if (b) *b = (bus_reply){.prev_id = 0xffu}; }
@@ -243,6 +263,7 @@ uint8_t bus_baud_request(bus_baud *b, uint32_t bps)
     if (!b) return 5u;
     if (!bus_baud_supported(bps)) return 4u;
     if (b->state != BUS_BAUD_STABLE) return 7u;
+    bus_baud_rescue(b);   /* fast18 review P1-B1: an accepted 844 in the start-up window ends it (the host has the rate) */
     if (bps == b->current) return 0u;
     b->target = bps; b->state = BUS_BAUD_PENDING;
     return 0u;
@@ -262,7 +283,12 @@ void bus_baud_frame(bus_baud *b)
 {
     if (!b) return;
     if (b->state == BUS_BAUD_UNCONFIRMED) { b->state = BUS_BAUD_STABLE; b->confirms++; }
-    if (b->boot_state == BUS_BOOT_WAITING) b->boot_state = BUS_BOOT_RESCUED;   /* a 1 Mbaud host is here */
+}
+
+/* fast18: only a PING to this servo (or broadcast) heard at 1 Mbaud in the window rescues (main.c decides). */
+void bus_baud_rescue(bus_baud *b)
+{
+    if (b && b->boot_state == BUS_BOOT_WAITING) b->boot_state = BUS_BOOT_RESCUED;
 }
 
 void bus_baud_boot(bus_baud *b, uint32_t boot_bps, uint32_t boot_us)
@@ -314,7 +340,7 @@ uint8_t bus_devcfg_resolve(const uint8_t block[BUS_DEVCFG_BYTES], uint8_t nv_id,
         uint32_t magic = (uint32_t)block[0] | ((uint32_t)block[1] << 8) | ((uint32_t)block[2] << 16) | ((uint32_t)block[3] << 24);
         uint16_t crc = (uint16_t)(block[28] | ((uint16_t)block[29] << 8));
         if (magic != BUS_DEVCFG_MAGIC) st = BUS_DEVCFG_ABSENT;
-        else if (block[4] != 1u || (block[6] != 0xffu && (block[6] < 3u || block[6] > 5u)) || block[7] != 0xffu || block[30] != 0xffu || block[31] != 0xffu ||
+        else if (block[4] != 1u || (block[6] != 0xffu && block[6] > 6u) || block[7] != 0xffu || block[30] != 0xffu || block[31] != 0xffu ||
                  dxl_crc(block, 28u) != crc || (block[5] > 252u && block[5] != 0xffu)) st = BUS_DEVCFG_INVALID;
         else if (block[5] == 0xffu) st = BUS_DEVCFG_DEFAULT;
         else { st = BUS_DEVCFG_OVERRIDE; id = block[5]; }
@@ -328,7 +354,7 @@ uint32_t bus_devcfg_boot_baud(const uint8_t block[BUS_DEVCFG_BYTES])
     uint8_t st;
     (void)bus_devcfg_resolve(block, 0u, &st);
     if (st != BUS_DEVCFG_DEFAULT && st != BUS_DEVCFG_OVERRIDE) return BUS_BOOT_BAUD;
-    return block[6] == 5u ? 3000000u : block[6] == 4u ? 2000000u : BUS_BOOT_BAUD;
+    return block[6] == 0xffu ? BUS_BOOT_BAUD : bus_baud_bps(block[6]);
 }
 
 uint8_t bus_lease_config(bus_lease *b, const uint8_t *in, uint16_t n, uint32_t now)

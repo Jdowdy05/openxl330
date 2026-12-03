@@ -17,7 +17,7 @@
        alt="What makes openxl330 different. 2 kHz torque PD: torque-based position control running at 2 kHz on the servo. Torque in real units: torque commands and feedback in N·m; Kp in N·m/rad, Kd in N·m·s/rad (see Notes at the end). Gear-train compensation: compensation for gear-train friction, back-EMF and rotor inertia. Protections you set: adjustable voltage, temperature and I²t limits; no travel or speed cut-offs. Lower lag: 53 ms best-fit lag vs 76–102 ms for stock in a like-for-like chirp test. Fast group bus: Fast Sync Read and grouped Sync Write at 1, 2 or 3 Mbaud.">
 </picture>
 
-**What's new in 0.2.1:** results from a six-servo arm (below), a gravity-compensated teach-mode example, and small fixes. See the [changelog](https://github.com/Jdowdy05/openxl330/blob/main/CHANGELOG.md).
+**What's new in 0.3.0:** fast18 firmware with seven baud rates (9,600 baud to 4 Mbaud) and a saved start-up rate, and typed calls for GUI front ends (protections, compensation, PD settings, data acquisition, install progress). See the [changelog](https://github.com/Jdowdy05/openxl330/blob/main/CHANGELOG.md).
 
 # openxl330
 
@@ -93,23 +93,35 @@ To install from a checkout instead, build the wheel and source archive from the 
 ```sh
 python -m pip install build
 python -m build
-python -m pip install dist/openxl330-0.2.1-py3-none-any.whl
+python -m pip install dist/openxl330-0.3.0-py3-none-any.whl
 ```
 
 ## Supported hardware
 
 The installer supports the **XL330-M288** (model 1200). The proven starting combinations use stock firmware V50, V52 or V53 and retained loader v6. The **XL330-M077** (model 1190) is a **beta**: its constants are estimated from its gear ratio, not yet measured on hardware, and installing on one needs `--beta` (see [servo models](https://github.com/Jdowdy05/openxl330/blob/main/docs/models.md)). Use a half-duplex TTL Dynamixel adapter and a separate servo power supply. See [wiring](https://github.com/Jdowdy05/openxl330/blob/main/docs/wiring.md) and [adapter setup](https://github.com/Jdowdy05/openxl330/blob/main/docs/adapters.md).
 
-Set a unique ID for each servo in Dynamixel Wizard while it still runs stock firmware. Install one servo at a time using the [install guide](https://github.com/Jdowdy05/openxl330/blob/main/docs/install.md). This release keeps the ID in the servo’s nonvolatile settings and starts at 1 Mbaud after each boot. Installing keeps the ID the servo has on its stock firmware, so set a unique ID in Dynamixel Wizard first; afterwards change it over the bus with `openxl330 set-id` (Dynamixel Wizard cannot change the ID of a servo running openxl330).
+Set a unique ID for each servo in Dynamixel Wizard while it still runs stock firmware. Install one servo at a time using the [install guide](https://github.com/Jdowdy05/openxl330/blob/main/docs/install.md). This release keeps the ID in the servo’s nonvolatile settings and starts at 1 Mbaud after each boot, unless you save another start-up rate (`openxl330 set-baud --to 115200 --save`; it runs at 9,600 baud to 4 Mbaud). Installing keeps the ID the servo has on its stock firmware, so set a unique ID in Dynamixel Wizard first; afterwards change it over the bus with `openxl330 set-id` (Dynamixel Wizard cannot change the ID of a servo running openxl330).
 
-**Tested on hardware so far (macOS):** the bundled firmware, `fw231-comp2-fast17`, has run on the six-servo XL330-M288 arm above, with both a BusLinker and a U2D2. That covered:
+**Tested on hardware so far (macOS):** the bundled firmware, `fw231-comp2-fast18`, has run on the six-servo XL330-M288 arm above, over a U2D2, installed and checked with the project's bench tools. That covered:
+
+- grouped reads at 1 and 3 Mbaud, and a 4 Mbaud traffic soak with torque off and with the arm holding still;
+- a saved start-up rate across a power cycle (57,600 and 9,600 baud), the 1 Mbaud rescue window, and a scan at all seven rates;
+- a 256-byte read at 9,600 baud, and the settings-log write-protection report.
+
+openxl330 0.3.0's own commands then ran with release 18 on the same arm and U2D2:
+
+- `scan --all-bauds`, `update` (keeping a saved start-up rate), and `set-id` across power cycles;
+- saved, cleared and mixed start-up rates, and runtime switches from 9,600 baud to 4 Mbaud;
+- the experimental route to stock and back for one servo with the other five connected, including a stock servo on the bus next to five openxl330 servos at 1 Mbaud (torque off).
+
+Its controller is the one release 17 (`fw231-comp2-fast17`) ran on the same arm, with both a BusLinker and a U2D2. That covered:
 
 - installing from stock with `experimental flash-all`, and going back to stock through Dynamixel Wizard, with the other servos connected;
 - 100 Hz motion with grouped reads and writes;
 - the raw torque command (teach mode);
 - an over-the-bus ID change across a power cycle.
 
-Not yet tested on hardware: sensor reacquire after an encoder dropout, armed behaviour between 7 and 8 V, the 65 °C shutoff, and the XL330-M077 images.
+Not yet tested on hardware: `openxl330 install` from stock with release 18 (`flash-all` ran the same install steps, from a stock servo at 1 Mbaud), `openxl330 recover` with release 18, the logging image (`update --variant logging` and the DAQ drain), a bus mixing stock and openxl330 servos with torque on, sensor reacquire after an encoder dropout, armed behaviour between 7 and 8 V, the 65 °C shutoff, and the XL330-M077 images.
 
 ## Protections
 
@@ -165,6 +177,8 @@ To report a bug or a hardware result, or to contribute, see [CONTRIBUTING](https
 The library and the bundled openxl330 firmware are licensed under [MIT](https://github.com/Jdowdy05/openxl330/blob/main/LICENSE). The README images include third-party artwork; see [third-party notices](https://github.com/Jdowdy05/openxl330/blob/main/THIRD_PARTY_NOTICES.md). ROBOTIS and DYNAMIXEL are used to identify the hardware and tools this project interoperates with.
 
 The arm model used in our demo is from [arXiv:2611.24554](https://arxiv.org/abs/2611.24554), with thanks to its authors.
+
+Brand assets: the openxl330 logo and wordmark are in [assets/brand/](https://github.com/Jdowdy05/openxl330/tree/main/assets/brand) (`mark.svg`, `mark-512.png`, `icon-512.png`, `favicon-32.png`, `wordmark-on-dark.png`, `wordmark-on-light.png`).
 
 ## Notes
 

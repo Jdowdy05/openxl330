@@ -10,7 +10,7 @@
 #include "bus.h"
 
 static uint8_t test_calibration[4096], test_nv[4096];
-static const uint8_t test_devcfg[BUS_DEVCFG_BYTES] = {0};
+static uint8_t test_devcfg[BUS_DEVCFG_BYTES];   /* fast18: tests may write a valid block */
 static void capture_with_schedule(const app_state *, app_write_plan *);
 #define BUS_DEVCFG_ADDRESS ((uintptr_t)test_devcfg)
 #define app_init(state, cal, nv, allow) app_init(state, test_calibration, test_nv, allow)
@@ -39,6 +39,9 @@ typedef struct {
     uint8_t bytes[MAX_BATCH];
     uint32_t count;
     bool rx_lost;
+    uint32_t gap_us;      /* fast18: line quiet this long before the batch (an empty read advances the clock first, */
+    bool quiet_after;     /* then one more empty read lets the loop look at the quiet line at the new time) */
+    void (*hook)(void);   /* fast18: runs just before the batch is delivered */
 } rx_batch;
 
 typedef struct {
@@ -46,8 +49,8 @@ typedef struct {
     uint16_t count;
 } tx_frame;
 
-static rx_batch batches[8];
-static tx_frame replies[4];
+static rx_batch batches[16];
+static tx_frame replies[12];
 static size_t batch_count, batch_index, reply_count;
 static unsigned idle_reads, pending_checks, pending_checks_left, captures;
 static uint32_t mock_us, timer_release, sensor_work_us, rx_epoch, rx_cursor;
@@ -95,6 +98,15 @@ static void enqueue(const uint8_t *bytes, size_t size, bool loss_before)
     memcpy(b->bytes, bytes, size);
     b->count = (uint32_t)size;
     b->rx_lost = loss_before;
+    b->gap_us = 0;
+    b->quiet_after = false;
+    b->hook = NULL;
+}
+static void enqueue_at(const uint8_t *bytes, size_t size, uint32_t gap_us, void (*hook)(void))
+{
+    enqueue(bytes, size, false);
+    batches[batch_count - 1].gap_us = gap_us;
+    batches[batch_count - 1].hook = hook;
 }
 
 /* All fixture payloads are chosen to require no byte stuffing. */
@@ -136,8 +148,11 @@ static void run_foreground(void)
 
 uint32_t hw_micros(void) { return mock_us; }
 static unsigned loader_reads;
+static uint32_t mock_wrp[2] = {0x1fu, 0x1fu};   /* fast18: FLASH_WRP1AR / WRP1BR; factory: no area */
+static unsigned wrp_reads;
 uint32_t hw_read32(uintptr_t addr)
 {
+    if (addr == 0x4002202cu || addr == 0x40022030u) { ++wrp_reads; return mock_wrp[(addr - 0x4002202cu) / 4u]; }
     if (addr >= APP_LOADER_BASE && addr < APP_PROGRAM_BASE) {   /* fast13: count reads of the loader region */
         ++loader_reads;
         return (uint32_t)addr * 2654435761u;
@@ -174,10 +189,12 @@ void platform_led(bool on) { (void)on; }
 /* fast17: the ID log page (firmware/idlog.h), simulated: program only on erased double words, whole-page erase */
 static uint8_t idlog_page[IDLOG_BYTES];
 static unsigned idlog_programs, idlog_erases;
+static bool idlog_fail;   /* fast18: every flash operation fails */
 static void idlog_blank(void) { memset(idlog_page, 0xff, sizeof idlog_page); }
 bool platform_flash_idlog(uint32_t offset, const uint8_t record[8])
 {
     CHECK(offset < IDLOG_BYTES && !(offset & 7u));
+    if (idlog_fail) return false;
     if (!record) { ++idlog_erases; idlog_blank(); return true; }
     for (unsigned i = 0; i < 8u; ++i) if (idlog_page[offset + i] != 0xffu) return false;
     memcpy(idlog_page + offset, record, 8); ++idlog_programs; return true;
@@ -192,7 +209,10 @@ uint32_t platform_uart_rx_loss(void) { return rx_epoch; }
 uint32_t platform_uart_rx_next(void) { return rx_cursor; }
 uint32_t platform_uart_rx_written(void) { return rx_cursor; }
 uint32_t platform_uart_rx_backlog_max(void) { return 0; }
-void platform_uart_rx_discard(void) { abort(); }
+void platform_uart_rx_discard(void) {}
+/* fast18: every UART rate change main.c makes */
+static uint32_t uart_bps[16];
+static unsigned uart_sets;
 void platform_uart_counts(uint32_t out[PLATFORM_UART_COUNTS])
 {
     memset(out, 0, PLATFORM_UART_COUNTS * sizeof *out);
@@ -200,7 +220,12 @@ void platform_uart_counts(uint32_t out[PLATFORM_UART_COUNTS])
 uint32_t platform_uart_fatal(void) { return 0; }
 uint32_t platform_uart_pending_faults(void) { return 0; }
 bool platform_uart_tx_idle(void) { return true; }
-bool platform_uart_set_baud(uint32_t bps) { (void)bps; abort(); }
+bool platform_uart_set_baud(uint32_t bps)
+{
+    CHECK(uart_sets < sizeof uart_bps / sizeof uart_bps[0]);
+    uart_bps[uart_sets++] = bps;
+    return true;
+}
 void platform_uart_set_rto(uint32_t bits) { (void)bits; }
 const volatile uint8_t *platform_uart_rx_ring(void) { abort(); }
 bool platform_uart_tx_irq(const uint8_t *data, uint16_t size)
@@ -220,7 +245,22 @@ uint32_t platform_uart_read(uint8_t *out, uint32_t limit)
             longjmp(finished, 1);
         return 0;
     }
-    const rx_batch *b = &batches[batch_index++];
+    rx_batch *b = &batches[batch_index];
+    if (bus_baud_switch_ready(&baud))   /* fast18: a host waits for an 844 reply before it talks at the new rate */
+        return 0;
+    if (b->gap_us) {                    /* the line was quiet: time passes with nothing received */
+        mock_us += b->gap_us;
+        b->gap_us = 0;
+        b->quiet_after = true;
+        return 0;
+    }
+    if (b->quiet_after) {
+        b->quiet_after = false;
+        return 0;
+    }
+    if (b->hook)
+        b->hook();
+    ++batch_index;
     CHECK(b->count <= limit);
     if (b->rx_lost)
         ++rx_epoch;
@@ -230,6 +270,10 @@ uint32_t platform_uart_read(uint8_t *out, uint32_t limit)
     return b->count;
 }
 
+/* fast18: with tx_byte_us set, the blocking transmit takes the frame's wire time and the control tick keeps running on
+ * time meanwhile (as TIM16 preempts the foreground wait on hardware), so the tick's main-loop stall check sees it */
+static uint32_t tx_byte_us;
+static unsigned tx_ticks;
 bool platform_uart_transmit(const uint8_t *data, uint16_t n)
 {
     CHECK(reply_count < sizeof replies / sizeof replies[0]);
@@ -237,6 +281,19 @@ bool platform_uart_transmit(const uint8_t *data, uint16_t n)
     tx_frame *r = &replies[reply_count++];
     r->count = n;
     memcpy(r->bytes, data, n);
+    if (tx_byte_us) {
+        const uint32_t end = mock_us + (uint32_t)n * tx_byte_us;
+        next_tick_us = mock_us;   /* the tick has been running all along */
+        while ((int32_t)(end - next_tick_us) >= 0) {
+            timer_release = next_tick_us;
+            mock_us = next_tick_us;
+            running_tick = true;
+            TIM16_IRQHandler();
+            running_tick = false;
+            ++tx_ticks;
+        }
+        mock_us = end;
+    }
     return true;
 }
 
@@ -450,15 +507,18 @@ static void torque_writes_masked(void)
 
 /* fast17-size: the FW231 images leave out reads 860, 1536, 840, 600, 336, 340 and writes 840, 336, 340 (build.sh DAQ=0
  * TUNE2=0 DIAG860=0, as this harness is built): reads answer 4 and writes 7, like any address the firmware does not have;
- * the kept neighbours (852, 324, 1088) still answer; fast17 moved 856 (sample budget) to the logging builds too. One boot
- * per case holds at most 4 replies: part 0..3. */
+ * the kept neighbours (852, 324, 1088) still answer; fast17 moved 856 (sample budget) to the logging builds too. fast18
+ * (flash) moved read 1080 (fast-start counters) and the 32/48/52 B forms of read 1064 there as well: 1080 answers 4, a long
+ * 1064 answers 5 (wrong size), the 16 and 24 B forms (openxl330 0.2.1 reads 24) still answer. One boot per case holds at
+ * most 4 replies: part 0..4. */
 static void trimmed_registers(unsigned part)
 {
-    static const struct { uint16_t address, size; bool write; uint8_t error; } rq[4][4] = {
+    static const struct { uint16_t address, size; bool write; uint8_t error; } rq[5][4] = {
         {{860, 20, false, 4}, {860, 12, false, 4}, {1536, 32, false, 4}, {840, 4, false, 4}},
         {{600, 32, false, 4}, {336, 16, false, 4}, {340, 12, false, 4}, {852, 16, false, 0}},
         {{840, 4, true, 7}, {336, 16, true, 7}, {340, 12, true, 7}, {324, 40, false, 0}},
-        {{856, 24, false, 4}, {1088, 20, false, 0}, {64, 4, false, 0}, {108, 8, false, 0}}};   /* fast17: 856 is a logging-build read */
+        {{856, 24, false, 4}, {1088, 20, false, 0}, {64, 4, false, 0}, {108, 8, false, 0}},   /* fast17: 856 is a logging-build read */
+        {{1080, 16, false, 4}, {1064, 32, false, 5}, {1064, 24, false, 0}, {1064, 16, false, 0}}};   /* fast18: logging-build reads */
     uint8_t packet[MAX_BATCH];
     for (unsigned k = 0; k < 4u; ++k) {
         uint8_t p[2 + 16] = {0};
@@ -497,7 +557,22 @@ static void set_id(void)
     CHECK(replies[1].bytes[4] == 9u && replies[1].bytes[7] == 0x55 && replies[1].bytes[8] == 0);
     CHECK(replies[2].bytes[4] == 9u && replies[2].bytes[8] == 0 && replies[2].bytes[9] == 9u && replies[2].bytes[10] == 2u);
     CHECK(get32(replies[2].bytes + 11) == (1u | (254u << 16)) && replies[2].bytes[15] == 1u);
+    CHECK(replies[2].bytes[16] == 0x80u);                                          /* fast18: reported (bit 7), no WRP area over page 27 */
     CHECK(idlog_page[8 + 1] == 9u && idlog_page[0] == 'X');
+}
+
+/* fast18 (owner 2026-12-01): read 1144 byte 7 reports the log page's write protection, decoded once at boot from FLASH_WRP1AR /
+ * WRP1BR (read-only: nothing else touches them). Area B over pages 20..31 -> bit 1; area A over 0..26 does not cover it. */
+static void set_id_wrp(void)
+{
+    uint8_t packet[MAX_BATCH], r[4];
+    mock_wrp[0] = 0u | 26u << 16; mock_wrp[1] = 20u | 31u << 16;
+    put16(r, 1144); put16(r + 2, 8);
+    enqueue(packet, instruction(packet, DEVICE_ID, 2, r, sizeof r), false);
+    enqueue(packet, instruction(packet, DEVICE_ID, 2, r, sizeof r), false);
+    run_foreground();
+    CHECK(reply_count == 2u && replies[0].bytes[16] == 0x82u && replies[1].bytes[16] == 0x82u);
+    CHECK(wrp_reads == 2u);                                                       /* both registers, once, at boot */
 }
 
 /* fast17: 1144 errors and guards: a broadcast write and a Sync Write row write nothing (no flash program); bad magic 4,
@@ -529,6 +604,227 @@ static void ping_model(void)
     CHECK(replies[0].bytes[9] == 0xb0 && replies[0].bytes[10] == 0x04 && replies[0].bytes[11] == 231);
 }
 
+/* ---- fast18 (v1.1 Stage 6): saved baud rate. Write 1148 {'S','E','T','1', kind 2, code, 0, 0}, read 1148 {saved code,
+ * start-up code, source 0 default / 1 device block / 2 log, boot state}; 844 takes all seven stock rates; start-up
+ * precedence log > device block > 1M; the 1 Mbaud rescue window (200 ms) held only by a PING to us or broadcast. */
+static size_t w844(uint8_t *packet, uint32_t bps)
+{
+    uint8_t p[6];
+    put16(p, 844); put32(p + 2, bps);
+    return instruction(packet, DEVICE_ID, 3, p, sizeof p);
+}
+static size_t w1148(uint8_t *packet, uint8_t id, const char magic[4], uint8_t kind, uint8_t value, uint8_t pad, uint16_t size)
+{
+    uint8_t p[2 + 8] = {0};
+    put16(p, 1148); memcpy(p + 2, magic, 4); p[6] = kind; p[7] = value; p[8] = pad;
+    return instruction(packet, id, 3, p, 2u + size);
+}
+static size_t rd(uint8_t *packet, uint8_t id, uint16_t address, uint16_t size)
+{
+    uint8_t p[4];
+    put16(p, address); put16(p + 2, size);
+    return instruction(packet, id, 2, p, sizeof p);
+}
+static void check_1148(size_t row, uint8_t saved, uint8_t boot, uint8_t source, uint8_t state)
+{
+    check_status(row, 0, 4);
+    const uint8_t *v = replies[row].bytes + 9;
+    fprintf(stdout, "read 1148 = %u %u %u %u\n", v[0], v[1], v[2], v[3]);
+    CHECK(v[0] == saved && v[1] == boot && v[2] == source && v[3] == state);
+}
+static uint8_t logged_baud(void) { idlog l; idlog_scan(&l); return l.value[IDLOG_TYPE_BAUD]; }
+/* a valid device block (format 1, default ID) with start-up baud code `code` */
+static void devcfg_block(uint8_t code)
+{
+    memset(test_devcfg, 0, sizeof test_devcfg);
+    memcpy(test_devcfg, "XLDC", 4); test_devcfg[4] = 1; test_devcfg[5] = 0xff; test_devcfg[6] = code; test_devcfg[7] = 0xff;
+    put16(test_devcfg + 28, dxl_crc(test_devcfg, 28)); test_devcfg[30] = test_devcfg[31] = 0xff;
+}
+/* the settings log page as an earlier boot left it: one type-2 record per code */
+static void log_bauds(const uint8_t *codes, unsigned n)
+{
+    idlog l; idlog_scan(&l);
+    for (unsigned i = 0; i < n; ++i) CHECK(idlog_write(&l, IDLOG_TYPE_BAUD, codes[i]) == 0);
+    idlog_programs = idlog_erases = 0;
+}
+static void arm_now(void) { app.enabled = true; }
+static void disarm_now(void) { CHECK(idlog_programs == 0u && idlog_erases == 0u); app.enabled = false; }
+static void flash_fails(void) { idlog_fail = true; app.enabled = false; }
+static void code_is_9600(void) { CHECK(app.nv.bytes[8] == 0u && baud.current == 9600u); }
+static void slow_ticks(void) { tx_byte_us = 1042u; }
+
+/* 844: every stock rate is accepted (each switch confirmed by the next frame); an unsupported one answers 4. Address 8
+ * reports the stock code. */
+static void baud_844_rates(void)
+{
+    static const uint32_t rates[8] = {9600u, 57600u, 115200u, 2000000u, 3000000u, 4000000u, 1000000u, 1234567u};
+    uint8_t packet[MAX_BATCH];
+    for (unsigned k = 0; k < 8u; ++k) enqueue_at(packet, w844(packet, rates[k]), 0, k == 1u ? code_is_9600 : NULL);
+    run_foreground();
+    CHECK(reply_count == 8u);
+    for (unsigned k = 0; k < 7u; ++k) check_status(k, 0, 0);
+    check_status(7, 4, 0);
+    CHECK(uart_sets == 7u);
+    for (unsigned k = 0; k < 7u; ++k) CHECK(uart_bps[k] == rates[k]);
+    CHECK(baud.current == 1000000u && baud.state == BUS_BAUD_STABLE && app.nv.bytes[8] == 3u);
+}
+
+/* 844 -> 57600, then 1148 at the new rate (the save frame confirms the switch) saves code 1 to the log page */
+static void commit_save(void)
+{
+    uint8_t packet[MAX_BATCH];
+    enqueue(packet, w844(packet, 57600u), false);
+    enqueue(packet, w1148(packet, DEVICE_ID, "SET1", 2, 1, 0, 8), false);
+    enqueue(packet, rd(packet, DEVICE_ID, 1148, 4), false);
+    run_foreground();
+    CHECK(reply_count == 3u && uart_sets == 1u && uart_bps[0] == 57600u);
+    check_status(0, 0, 0); check_status(1, 0, 0);
+    check_1148(2, 1, 3, 0, 0);
+    CHECK(logged_baud() == 1u && idlog_page[8] == 2u && idlog_page[9] == 1u && idlog_erases == 1u && idlog_programs == 2u);
+}
+
+/* 1148 errors: size 5; bad magic, unknown kind, value other than the current code or 0xFF, non-zero padding 4; armed, a
+ * flash failure 7. Nothing is written. A switch pending or unconfirmed (7) cannot meet a 1148 frame in the loop (the UART
+ * switches before the next frame is parsed; the save frame itself confirms), so set_write is called directly for it. */
+static void commit_errors(void)
+{
+    uint8_t packet[MAX_BATCH];
+    enqueue(packet, w1148(packet, DEVICE_ID, "SET1", 2, 3, 0, 7), false);
+    enqueue(packet, w1148(packet, DEVICE_ID, "SET2", 2, 3, 0, 8), false);
+    enqueue(packet, w1148(packet, DEVICE_ID, "SET1", 3, 3, 0, 8), false);
+    enqueue(packet, w1148(packet, DEVICE_ID, "SET1", 2, 1, 0, 8), false);
+    enqueue(packet, w1148(packet, DEVICE_ID, "SET1", 2, 3, 1, 8), false);
+    enqueue_at(packet, w1148(packet, DEVICE_ID, "SET1", 2, 3, 0, 8), 0, arm_now);
+    enqueue_at(packet, w1148(packet, DEVICE_ID, "SET1", 2, 3, 0, 8), 0, flash_fails);
+    run_foreground();
+    CHECK(reply_count == 7u);
+    static const uint8_t want[7] = {5, 4, 4, 4, 4, 7, 7};
+    for (unsigned k = 0; k < 7u; ++k) check_status(k, want[k], 0);
+    CHECK(idlog_programs == 0u && idlog_erases == 0u);
+    static const uint8_t good[8] = {'S', 'E', 'T', '1', 2, 3, 0, 0};
+    idlog_fail = false; app.enabled = false;
+    baud.state = BUS_BAUD_PENDING; CHECK(set_write(good, 8) == 7);
+    baud.state = BUS_BAUD_UNCONFIRMED; CHECK(set_write(good, 8) == 7);
+    baud.state = BUS_BAUD_STABLE; baud.boot_state = BUS_BOOT_WAITING; CHECK(set_write(good, 8) == 7);
+    CHECK(idlog_programs == 0u && idlog_erases == 0u);
+    baud.boot_state = BUS_BOOT_RESCUED; CHECK(set_write(good, 8) == 0 && logged_baud() == 3u);
+}
+
+/* 0xFF clears: a saved 57600 (code 1) over a device block at 3M; rescued at 1M, the clear writes a 0xFF record (the next
+ * boot then uses the device block: boot-precedence-1) */
+static void commit_clear(void)
+{
+    static const uint8_t saved[1] = {1};
+    devcfg_block(5); log_bauds(saved, 1);
+    uint8_t packet[MAX_BATCH];
+    enqueue(packet, instruction(packet, DEVICE_ID, 1, NULL, 0), false);
+    enqueue(packet, w1148(packet, DEVICE_ID, "SET1", 2, 0xff, 0, 8), false);
+    enqueue(packet, rd(packet, DEVICE_ID, 1148, 4), false);
+    run_foreground();
+    CHECK(reply_count == 3u && uart_sets == 0u);
+    check_status(1, 0, 0);
+    check_1148(2, 0xff, 1, 2, BUS_BOOT_RESCUED);
+    CHECK(logged_baud() == IDLOG_NONE && idlog_page[16] == 2u && idlog_page[17] == 0xffu);
+}
+
+/* a broadcast 1148 is refused (silently) by an armed servo and saved by an OFF one */
+static void commit_broadcast_mixed(void)
+{
+    uint8_t packet[MAX_BATCH];
+    enqueue_at(packet, w1148(packet, 0xfe, "SET1", 2, 3, 0, 8), 0, arm_now);
+    enqueue_at(packet, w1148(packet, 0xfe, "SET1", 2, 3, 0, 8), 0, disarm_now);
+    enqueue(packet, rd(packet, DEVICE_ID, 1148, 4), false);
+    run_foreground();
+    CHECK(reply_count == 1u);
+    check_1148(0, 3, 3, 0, 0);
+    CHECK(logged_baud() == 3u);
+}
+
+/* start-up precedence, read 1148 inside the window, then 250 ms of silence:
+ *   0: log 1 + block 5 -> 57600 (source log);  1: log 1 then cleared + block 5 -> 3M (source block);
+ *   2: neither -> 1M, no window;               3: log 3 (a saved 1M) + block 5 -> 1M, no window */
+static void boot_precedence(unsigned part)
+{
+    static const uint8_t logs[4][2] = {{1, 0}, {1, 0xff}, {0, 0}, {3, 0}};
+    static const unsigned nlog[4] = {1, 2, 0, 1};
+    static const uint8_t boot[4] = {1, 5, 3, 3}, source[4] = {2, 1, 0, 2};
+    static const uint32_t bps[4] = {57600u, 3000000u, 0u, 0u};
+    if (part != 2u) devcfg_block(5);
+    log_bauds(logs[part], nlog[part]);
+    uint8_t packet[MAX_BATCH];
+    const uint8_t junk = 0;
+    enqueue(packet, rd(packet, DEVICE_ID, 1148, 4), false);
+    enqueue_at(&junk, 1, 250000u, NULL);
+    run_foreground();
+    CHECK(reply_count == 1u);
+    check_1148(0, nlog[part] ? logs[part][nlog[part] - 1u] : 0xffu, boot[part], source[part], bps[part] ? BUS_BOOT_WAITING : BUS_BOOT_NONE);
+    if (bps[part]) CHECK(uart_sets == 1u && uart_bps[0] == bps[part] && baud.boot_state == BUS_BOOT_SWITCHED && app.nv.bytes[8] == boot[part]);
+    else CHECK(uart_sets == 0u && baud.boot_state == BUS_BOOT_NONE && baud.current == 1000000u);
+}
+
+/* the 200 ms rescue window (saved 3M): 0 a read to our ID, 1 a PING to another ID and another servo's status packet
+ * do not hold it; 2 a PING to our ID and 3 a broadcast PING keep 1 Mbaud for this power cycle */
+static void rescue_ping_only(unsigned part)
+{
+    static const uint8_t saved[1] = {5};
+    log_bauds(saved, 1);
+    uint8_t packet[MAX_BATCH], status[1] = {0};
+    const uint8_t junk = 0;
+    if (part == 0u) enqueue(packet, rd(packet, DEVICE_ID, 1148, 4), false);
+    if (part == 1u) { enqueue(packet, instruction(packet, 9, 1, NULL, 0), false); enqueue(packet, instruction(packet, 7, 0x55, status, 1), false); }
+    if (part == 2u) enqueue(packet, instruction(packet, DEVICE_ID, 1, NULL, 0), false);
+    if (part == 3u) enqueue(packet, instruction(packet, 0xfe, 1, NULL, 0), false);
+    enqueue_at(&junk, 1, 250000u, NULL);
+    run_foreground();
+    if (part < 2u) CHECK(uart_sets == 1u && uart_bps[0] == 3000000u && baud.boot_state == BUS_BOOT_SWITCHED);
+    else CHECK(uart_sets == 0u && baud.boot_state == BUS_BOOT_RESCUED && baud.current == 1000000u);
+    CHECK(baud.boot_since_us + BUS_RESCUE_US <= mock_us);
+}
+
+/* during the window 1148 is refused (a switch is pending); rescued at 1M it saves code 3 (the next boot: 1M, no window,
+ * boot-precedence-3) */
+static void commit_while_rescued(void)
+{
+    static const uint8_t saved[1] = {5};
+    log_bauds(saved, 1);
+    uint8_t packet[MAX_BATCH];
+    enqueue(packet, w1148(packet, DEVICE_ID, "SET1", 2, 3, 0, 8), false);
+    enqueue(packet, instruction(packet, DEVICE_ID, 1, NULL, 0), false);
+    enqueue(packet, w1148(packet, DEVICE_ID, "SET1", 2, 3, 0, 8), false);
+    enqueue(packet, rd(packet, DEVICE_ID, 1148, 4), false);
+    run_foreground();
+    CHECK(reply_count == 4u && uart_sets == 0u);
+    check_status(0, 7, 0); check_status(2, 0, 0);
+    check_1148(3, 3, 5, 2, BUS_BOOT_RESCUED);
+    CHECK(logged_baud() == 3u);
+}
+
+/* 9600: a 256 B read (267 B on the wire, ~278 ms) whose request arrives in two parts 4 ms apart: no frame-gap reset
+ * (5 ms at 9600), and the reply's blocking transmit with the tick running does not trip the main-loop stall check */
+static void slow_long_reply(void)
+{
+    uint8_t packet[MAX_BATCH];
+    enqueue(packet, w844(packet, 9600u), false);
+    size_t n = rd(packet, DEVICE_ID, 0, 256);
+    enqueue_at(packet, 7, 0, slow_ticks);
+    enqueue_at(packet + 7, n - 7u, 4000u, NULL);
+    run_foreground();
+    CHECK(uart_sets == 1u && uart_bps[0] == 9600u && reply_count == 2u);
+    check_status(0, 0, 0); check_status(1, 0, 256);
+    fprintf(stdout, "9600 reply %u B, %u ticks during it, gap resets %u\n", replies[1].count, tx_ticks, parse_gap_resets);
+    CHECK(tx_ticks * APP_PERIOD_US > MAIN_STALL_US && parse_gap_resets == 0u && main_stall_allow_us == 0u && app.faults == 0u);
+}
+
+/* fast18: release 18, ABI 6 */
+static void release_18(void)
+{
+    uint8_t packet[MAX_BATCH];
+    enqueue(packet, rd(packet, DEVICE_ID, 1120, 16), false);
+    run_foreground();
+    check_status(0, 0, 16);
+    CHECK(get32(replies[0].bytes + 9) == (18u | ((uint32_t)FW231_VARIANT << 16) | (6u << 24)));
+}
+
 static void parser_recovery(bool loss, bool skip)
 {
     uint8_t ping[MAX_BATCH];
@@ -556,7 +852,7 @@ static void parser_recovery(bool loss, bool skip)
     CHECK(replies[0].bytes[9] == 176 && replies[0].bytes[10] == 4);
     CHECK(replies[0].bytes[11] == APP_FIRMWARE_VERSION);
     CHECK(parse_gap_resets == 0);
-    CHECK(parse_loss_resets == (loss && !skip ? 1u : 0u));
+    CHECK(parse_loss_resets == (APP_DIAG860 && loss && !skip ? 1u : 0u));   /* fast18: counted only by logging builds */
     CHECK(app.faults == 0);
 }
 
@@ -626,8 +922,21 @@ int main(int argc, char **argv)
     else if (!strcmp(test, "torque-writes-masked")) torque_writes_masked();
     else if (!strcmp(test, "ping-model")) ping_model();
     else if (!strcmp(test, "set-id")) set_id();
+    else if (!strcmp(test, "set-id-wrp")) set_id_wrp();
     else if (!strcmp(test, "set-id-guards")) set_id_guards();
-    else if (!strncmp(test, "trimmed-registers-", 18) && test[18] >= '0' && test[18] <= '3' && !test[19])
+    else if (!strcmp(test, "baud-844-rates")) baud_844_rates();
+    else if (!strcmp(test, "commit-save")) commit_save();
+    else if (!strcmp(test, "commit-errors")) commit_errors();
+    else if (!strcmp(test, "commit-clear")) commit_clear();
+    else if (!strcmp(test, "commit-broadcast-mixed")) commit_broadcast_mixed();
+    else if (!strcmp(test, "commit-while-rescued")) commit_while_rescued();
+    else if (!strcmp(test, "slow-long-reply")) slow_long_reply();
+    else if (!strcmp(test, "release-18")) release_18();
+    else if (!strncmp(test, "boot-precedence-", 16) && test[16] >= '0' && test[16] <= '3' && !test[17])
+        boot_precedence((unsigned)(test[16] - '0'));
+    else if (!strncmp(test, "rescue-ping-only-", 17) && test[17] >= '0' && test[17] <= '3' && !test[18])
+        rescue_ping_only((unsigned)(test[17] - '0'));
+    else if (!strncmp(test, "trimmed-registers-", 18) && test[18] >= '0' && test[18] <= '4' && !test[19])
         trimmed_registers((unsigned)(test[18] - '0'));
     else CHECK(false);
     printf("PASS %s\n", test);

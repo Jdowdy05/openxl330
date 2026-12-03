@@ -341,7 +341,7 @@ def test_status_offers_the_bundled_update_for_fast15(run_cli, monkeypatch):
 
 def test_status_reports_discovery_only_for_unknown_abi(run_cli, monkeypatch):
     compatible, unknown = app_servo(1), app_servo(2)
-    unknown.release_id = dict(unknown.release_id, abi=6)                       # newer than MAX_ABI (5)
+    unknown.release_id = dict(unknown.release_id, abi=7)                       # newer than MAX_ABI (6)
     read = unknown.read
     attempted = []
 
@@ -355,7 +355,7 @@ def test_status_reports_discovery_only_for_unknown_abi(run_cli, monkeypatch):
     assert code == 0 and not err
     first, second = json.loads(out)
     assert first["id"] == 1 and first["supported"] and first["enabled"] is False
-    assert second["id"] == 2 and second["abi"] == 6 and not second["supported"]
+    assert second["id"] == 2 and second["abi"] == 7 and not second["supported"]
     assert second["enabled"] is None and second["faults"] is None
     assert attempted == [registers.MARKER, registers.BUSDIAG]
 
@@ -633,10 +633,58 @@ def test_install_beta_flag_reaches_the_policy(run_cli, monkeypatch):
     code, out, err = run_cli("install", "--stock-id", "1")
     assert code == 1 and "--beta" in err and factory.mode == "stock"
     code, out, err = run_cli("install", "--stock-id", "1", "--beta", "--json")
-    assert code == 0 and json.loads(out)["release"] == "fw231-comp2-fast17-m077" and factory.mode == "app"
+    assert code == 0 and json.loads(out)["release"] == "fw231-comp2-fast18-m077" and factory.mode == "app"
 
 
 def test_update_beta_flag_is_recorded(run_cli):
     code, out, err = run_cli("update", "--id", "1", "--beta", "--json")
     assert code == 0, err
     assert json.loads(out)["allow_beta"] is True
+
+
+# ------------------------------------------------------------------------- saved start-up rate (release 18)
+def test_set_baud_takes_the_seven_rates_and_saves(run_cli, monkeypatch):
+    a, b = app_servo(1), app_servo(2)
+    use_sim(monkeypatch, a, b)
+    code, out, err = run_cli("set-baud", "--to", "57600", "--save", "--json", n=2)
+    assert code == 0, err
+    assert json.loads(out) == dict(baud=57_600, confirmed=[1, 2], missing=[], previous=1_000_000, saved=[1, 2],
+                                   unsaved={})
+    assert a.baud_log == b.baud_log == [1] and a.baud == 57_600
+    assert "start at 57600 baud after a power cycle" in err and "200 ms" in err
+
+
+def test_set_baud_without_save_names_the_start_up_rate(run_cli, monkeypatch):
+    use_sim(monkeypatch, app_servo(1))
+    code, out, err = run_cli("set-baud", "--to", "115200")
+    assert code == 0 and "pass --baud 115200 on later commands" in err and "--save" in err
+
+
+def test_set_baud_reports_a_failed_save(run_cli, monkeypatch):
+    a = app_servo(1)
+    real = a.write
+    a.write = lambda address, data, broadcast=False: 7 if address == registers.SETTINGS else real(address, data,
+                                                                                                    broadcast)
+    use_sim(monkeypatch, a)
+    code, out, err = run_cli("set-baud", "--to", "2000000", "--save")
+    assert code == 1 and "ID 1" in err and "error 7" in err and a.baud == 2_000_000
+
+
+def test_save_baud_saves_and_clears_the_rate_the_servos_run_at(run_cli, monkeypatch):
+    a = app_servo(1)
+    a.baud = 2_000_000
+    use_sim(monkeypatch, a, baud=2_000_000)
+    code, out, err = run_cli("save-baud", "--baud", "2000000", "--ids", "1", "--json")
+    assert code == 0, err
+    assert json.loads(out) == [dict(id=1, saved=2_000_000, startup=1_000_000, source="default", boot_state="none")]
+    assert a.baud_log == [4] and "200 ms" in err
+    code, out, err = run_cli("save-baud", "--baud", "2000000", "--ids", "1", "--clear", "--json")
+    assert code == 0 and json.loads(out)[0]["saved"] is None and a.baud_log == [4, 0xFF]
+
+
+def test_save_baud_refused_while_enabled_names_the_off_command(run_cli, monkeypatch):
+    a = app_servo(1)
+    a.enabled = 1
+    use_sim(monkeypatch, a)
+    code, out, err = run_cli("save-baud", "--ids", "1")
+    assert code == 1 and "`openxl330 off --port SIM --ids 1`" in err and a.baud_log == []

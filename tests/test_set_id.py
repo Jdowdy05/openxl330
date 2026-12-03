@@ -41,9 +41,9 @@ def test_encode_set_id_refuses_bad_ids(bad):
 
 def test_decode_id_log():
     raw = bytes([7, 2]) + struct.pack('<HHH', 3, 252, 0)
-    assert registers.decode_id_log(raw) == dict(log_id=7, source='log', used=3, free=252)
+    assert registers.decode_id_log(raw) == dict(log_id=7, source='log', used=3, free=252, formatted=False, ecc_seen=False, log_writable=None, wrp_areas=())
     raw = bytes([0xFF, 0]) + struct.pack('<HHH', 0, 255, 0)
-    assert registers.decode_id_log(raw) == dict(log_id=None, source='nv', used=0, free=255)
+    assert registers.decode_id_log(raw) == dict(log_id=None, source='nv', used=0, free=255, formatted=False, ecc_seen=False, log_writable=None, wrp_areas=())
     assert registers.decode_id_log(bytes([0xFF, 1]) + bytes(6))['source'] == 'devcfg'
 
 
@@ -57,7 +57,7 @@ def test_sim_set_id_replies_from_old_id_then_answers_new():
     with pytest.raises(NoReply):
         wire.ping(1)
     log = registers.decode_id_log(wire.read(5, *registers.SET_ID))
-    assert log == dict(log_id=5, source='log', used=1, free=254)
+    assert log == dict(log_id=5, source='log', used=1, free=254, formatted=True, ecc_seen=False, log_writable=None, wrp_areas=())
     assert registers.decode_busdiag(wire.read(5, *registers.BUSDIAG))['id'] == 5
 
 
@@ -92,7 +92,8 @@ def test_sim_id_log_survives_power_cycle_and_ff_drops_back_to_nv_id():
     assert s.effective_id() == 9
     wire.write(9, 1144, registers.encode_set_id(0xFF))
     assert s.effective_id() == 3
-    assert registers.decode_id_log(wire.read(3, *registers.SET_ID)) == dict(log_id=None, source='nv', used=2, free=253)
+    assert registers.decode_id_log(wire.read(3, *registers.SET_ID)) == dict(log_id=None, source='nv', used=2, free=253, formatted=True,
+                                                                                              ecc_seen=False, log_writable=None, wrp_areas=())
 
 
 def test_sim_broadcast_and_sync_write_set_id_ignored():
@@ -115,12 +116,17 @@ def test_sim_older_release_has_no_id_log():
 
 
 def test_sim_install_of_an_image_reaching_the_log_page_erases_it():
-    """A logging image (39220 B) reaches into the log page 0x0800D800..0x0800DFFF; a performance image (38896 B) ends
-    below it and keeps the log unless the loader erases the whole region (SimServo.loader_erases_region)."""
+    """An image over 38904 B (fast17's logging images, 39220 B) reaches into the log page 0x0800D800..0x0800DFFF; the
+    fast18 images (38148 / 38624 B) end below it and keep the log unless the loader erases the whole region
+    (SimServo.loader_erases_region)."""
     s = fast17_servo(1)
     s.id_log = [4]
-    s.flash_write(0x4000, images.Release('fw231-comp2-fast17-log').packaged().raw)
+    s.flash_write(0x4000, make_fw231_program(size=39220))
     assert s.id_log == []
+    g = fast17_servo(5)
+    g.id_log = [4]
+    g.flash_write(0x4000, images.Release('fw231-comp2-fast18-log').packaged().raw)   # 38624 B: below the page
+    assert g.id_log == [4]
     k = fast17_servo(4)
     k.id_log = [4]
     k.flash_write(0x4000, RELEASE.packaged().raw)                       # the performance image: below the page
@@ -165,7 +171,7 @@ def test_set_id_happy_path_receipt_and_history(tmp_path):
     wire, port = make_bus([s])
     r = install.set_id(wire, servo_id=1, new_id=5, records=tmp_path)
     assert r['completed'] and r['servo_id'] == 5 and r['previous_id'] == 1 and r['write_sent'] is True
-    assert r['id_log_before']['source'] == 'nv' and r['id_log_after'] == dict(log_id=5, source='log', used=1, free=254)
+    assert r['id_log_before']['source'] == 'nv' and r['id_log_after'] == dict(log_id=5, source='log', used=1, free=254, formatted=True, ecc_seen=False, log_writable=None, wrp_areas=())
     assert history(tmp_path, r)[-1]['id'] == 5 and history(tmp_path, r)[-1]['completed'] is True
     assert s.effective_id() == 5 and len(write_frame(port, 1144)) == 1
 
@@ -309,7 +315,7 @@ def test_update_refuses_to_lose_a_logged_id_to_an_older_release(tmp_path):
     s = logged_servo()
     wire, port = make_bus([s])
     with pytest.raises(InstallError) as e:                     # a logging image has no ID log
-        install.update(wire, servo_id=5, release='fw231-comp2-fast17-log', records=tmp_path)
+        install.update(wire, servo_id=5, release='fw231-comp2-fast18-log', records=tmp_path)
     assert 'set-id' in str(e.value) and 'ID 1' in str(e.value) and 'allow_id_change' in str(e.value)
     assert [d for _, d in port.tx_log if len(d) > 7 and d[7] == 0xF9] == [] and s.effective_id() == 5
 
@@ -473,7 +479,7 @@ def test_recover_after_an_interrupted_update_keeps_the_logged_id(tmp_path, keep_
 
 def test_recover_to_a_release_without_an_id_log_says_the_logged_id_is_lost(tmp_path):
     s = logged_servo()
-    wire, _ = interrupted_update(s, tmp_path, images.Release('fw231-comp2-fast17-log'), keep_log=False,
+    wire, _ = interrupted_update(s, tmp_path, images.Release('fw231-comp2-fast18-log'), keep_log=False,
                                  allow_id_change=True)
     s.release_override = None                                 # what boots now is the logging image itself (no log)
     r = install.recover(wire, servo_id=1, records=tmp_path)
@@ -523,7 +529,7 @@ def test_set_id_on_a_full_log_compacts_it(tmp_path):
     wire, _ = make_bus([s])
     r = install.set_id(wire, servo_id=1, new_id=5, records=tmp_path)
     assert r['completed'] and r['id_log_before']['free'] == 0
-    assert r['id_log_after'] == dict(log_id=5, source='log', used=1, free=254)
+    assert r['id_log_after'] == dict(log_id=5, source='log', used=1, free=254, formatted=True, ecc_seen=False, log_writable=None, wrp_areas=())
 
 
 def test_set_id_error_7_rereads_the_log_and_warns_when_it_was_erased(tmp_path):

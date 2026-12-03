@@ -171,7 +171,7 @@ def test_sim_boots_installed_release(sim_bus, packaged, flash_snapshot_of):
     assert (w0 & 0xFFFF, (w0 >> 16) & 0xFF, w0 >> 24) == (rid["number"], 1, rid["abi"])
     assert (w1, w2, w3) == (rid["source_id"], 0, 0)
     assert wire.read(4, 1136, 8) == struct.pack("<II", zlib.crc32(before[0]), 0x4000)
-    assert registers.decode_busdiag(wire.read(4, *registers.BUSDIAG))["abi"] == rid["abi"] == 5
+    assert registers.decode_busdiag(wire.read(4, *registers.BUSDIAG))["abi"] == rid["abi"] == 6
     with pytest.raises(Rejected) as e:
         wire._flash_read(4, 0x08000000, 16)                             # the release never returns loader bytes
     assert e.value.error == 4
@@ -436,7 +436,8 @@ def test_sim_off_and_faults_stop_the_model(sim_bus, fw231_servos):
 
 def test_sim_protections_comp_and_duty(sim_bus, fw231_servos):
     """848 protections {current RMS mA, temperature C, max volts x10 (50..70)} read back with the live RMS, are
-    refused while enabled and trip the servo OFF; 324 compensation reads back what was written; 260 open-loop duty
+    refused while enabled and trip the servo OFF; 324 compensation reads back the nine words written (word 9 is the
+    live compensation torque); 260 open-loop duty
     needs the configuration, is latched while OFF and applies at ARM, until OFF or INT32_MIN."""
     s = fw231_servos(1)[0]
     wire, _ = sim_bus([s])
@@ -447,9 +448,9 @@ def test_sim_protections_comp_and_duty(sim_bus, fw231_servos):
         with pytest.raises(Rejected) as e:
             wire.write(1, registers.PROTECT, bad)                                   # temperature 10, vmax 7.5 V
         assert e.value.error == 4
-    comp = struct.pack("<10I", 1, 2, 3, 4, 5, 6, 7, 8, 0x102, 0x31504d43)
+    comp = struct.pack("<10I", 1, 2, 3, 4, 655, 6, 7, 8, 0x102, 0x31504d43)   # veps >= 655 once c0/c1 are used
     wire.write(1, registers.COMP[0], comp)
-    assert wire.read(1, *registers.COMP) == comp
+    assert wire.read(1, *registers.COMP) == comp[:36] + bytes(4)                # word 9: the live comp torque
     with pytest.raises(Rejected) as e:
         wire.write(1, registers.DUTY, struct.pack("<i", 240))                       # not configured: 4
     assert e.value.error == 4

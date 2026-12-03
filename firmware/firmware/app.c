@@ -1,4 +1,6 @@
+#include "le32.h"
 #include "app.h"
+#include "joint_comp2.h"
 
 #include "observability.h"
 #include "bam_native.h"
@@ -14,8 +16,7 @@ _Static_assert(sizeof(torque_velocity_t)==32,"velocity fixed RAM");
 _Static_assert(offsetof(torque_velocity_t,last_fraction_q16)==12,"fraction reuses padding");
 _Static_assert(sizeof(app_record)==APP_RECORD_BYTES,"DAQ layout");
 static uint16_t u16(const uint8_t *p){return (uint16_t)(p[0]|((uint16_t)p[1]<<8));}
-static uint32_t u32(const uint8_t *p){return (uint32_t)u16(p)|((uint32_t)u16(p+2)<<16);}
-static int32_t i32(const uint8_t *p){uint32_t x=u32(p);return x<=INT32_MAX?(int32_t)x:(int32_t)((int64_t)x-INT64_C(4294967296));}
+static int32_t i32(const uint8_t *p){uint32_t x=fw_le32(p);return x<=INT32_MAX?(int32_t)x:(int32_t)((int64_t)x-INT64_C(4294967296));}
 __attribute__((unused)) static void p16(uint8_t *p,uint16_t v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);}
 __attribute__((unused)) static void p32(uint8_t *p,uint32_t v){p16(p,(uint16_t)v);p16(p+2,(uint16_t)(v>>16));}
 /* PD-comp image (owner, 2026-11-20: "the PD but with the geartrain cancelation integrated into the controller").
@@ -47,7 +48,8 @@ _Static_assert(sizeof app_hpd_default==12u,"hpd default size");
 _Static_assert(sizeof app_comp_default==40u&&sizeof app_comp2_default==16u,"comp default sizes");
 _Static_assert(__BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__,"comp default tables are passed as little-endian bytes");
 bool app_load_default_comp(joint_control *c){
- return joint_set_comp(c,(const uint8_t *)app_comp_default,40)&&joint_set_comp2(c,(const uint8_t *)app_comp2_default,16)
+ return joint_set_comp(c,(const uint8_t *)app_comp_default,40)
+  &&joint_apply_comp2(c,app_comp2_default[0],app_comp2_default[1],app_comp2_default[2],app_comp2_default[3])
 #if APP_TUNE2
   &&joint_set_hpd(c,(const uint8_t *)app_hpd_default,12)
 #endif
@@ -78,13 +80,13 @@ static bool bam_reference(app_state *s){(void)s;return false;}
 void app_fault(app_state *s,uint32_t f){if(!s)return;
  s->faults|=f;stop(s);s->ready=false;s->good_ticks=0;}
 bool app_init(app_state *s,const uint8_t *cal,const uint8_t *nv,bool allow){
- if(!s)return false;*s=(app_state){0};s->motor_allowed=allow && APP_ALLOW_MOTOR;joint_init(&s->control);
+ if(!s)return false;*s=(app_state){0};s->motor_allowed=allow && APP_ALLOW_MOTOR;joint_init_zeroed(&s->control);
 #if APP_DEFAULT_COMP
  if(!app_load_default_comp(&s->control)){app_fault(s,APP_FAULT_CONFIG);return false;}
 #endif
  s->duration_ticks=2000;s->travel_limit=8192;s->speed_limit=15000;s->current_rms_limit_ma=1000u;s->temp_limit_c=65u;s->vmax_dv=80u;s->upper_volt_on=true;   /* fast17 (owner 2026-11-24): 8.0 V upper trip, 1152 = 1 */
- if(xl330_nv_open(&s->nv,nv,4096))s->nv_model=u16(s->nv.bytes);
- if(!s->nv_model || !xl330_nv_config_read(&s->nv,&s->nv_config) || s->nv_model!=APP_MODEL_NUMBER || !xl330_calibration_load(&s->calibration,cal,4096)){app_fault(s,APP_FAULT_CONFIG);return false;}
+ if(xl330_nv_open_zeroed_page(&s->nv,nv))s->nv_model=u16(s->nv.bytes);
+ if(!s->nv_model || !xl330_nv_config_read(&s->nv,&s->nv_config) || s->nv_model!=APP_MODEL_NUMBER || !xl330_calibration_load_zeroed_page(&s->calibration,cal)){app_fault(s,APP_FAULT_CONFIG);return false;}
  s->startup_valid=true;return true;
 }
 void app_note_timing_trip(app_state *s,uint32_t site,uint32_t late,uint32_t elapsed,uint32_t enc,uint32_t adc,uint32_t calc,uint32_t out,uint32_t sample){if(!s||!site||s->first_trip[0])return;s->first_trip[0]=site;s->first_trip[1]=late;s->first_trip[2]=elapsed;s->first_trip[3]=enc;s->first_trip[4]=adc;s->first_trip[5]=calc;s->first_trip[6]=out;s->first_trip[7]=sample;}
@@ -209,7 +211,7 @@ void app_low_format(const app_state *s,const uint32_t *snap,uint16_t address,uin
   out[i]=v;}
 }
 /* fast17: one serializer for the word registers of app_read (flash): little-endian words, the read heartbeat, 0. */
-static __attribute__((noinline)) uint8_t put_words(app_state *s,uint8_t *out,const uint32_t *v,unsigned n){for(unsigned i=0;i<4u*n;i++)out[i]=(uint8_t)(v[i>>2]>>(8u*(i&3u)));s->last_heartbeat_us=s->now_us;return 0;}
+static __attribute__((noinline)) uint8_t put_words(app_state *s,uint8_t *out,const uint32_t *v,unsigned n){const uint8_t *b=(const uint8_t *)v;for(unsigned i=0;i<4u*n;i++)out[i]=b[i];s->last_heartbeat_us=s->now_us;return 0;}
 uint8_t app_read(void *ctx,uint16_t address,uint16_t size,uint8_t *out){
  app_state *s=ctx;if(!s||!out||!size||size>384u)return 5;
  if(0){}
@@ -243,12 +245,12 @@ uint8_t app_write_prepare(app_write_plan *p,uint16_t address,uint16_t size,const
 #if !APP_BAM
  if(address==272u)return 7;
 #else
- if(address==272u){if(size!=16u)return 5;if(p->enabled||p->bam.running)return 7;uint32_t kind=u32(data+4),mode=u32(data+8),stride=u32(data+12);int32_t center;
+ if(address==272u){if(size!=16u)return 5;if(p->enabled||p->bam.running)return 7;uint32_t kind=fw_le32(data+4),mode=fw_le32(data+8),stride=fw_le32(data+12);int32_t center;
   if(!p->startup_valid||kind>3u||mode||stride!=1u||!bam_center((uint8_t)kind,i32(data),&center))return 4;
   p->requested_bam=(app_bam){.center_counts=i32(data),.center_q16=center,.kind=(uint8_t)kind,.stride=1u,.selected=true};p->kind=272;return 0;}
 #endif
- if(address==256u){if(size!=16u)return 5;if(APP_BAM&&p->bam.running)return 7;int32_t target=i32(data);uint32_t duration=u32(data+4);
-  uint32_t profile=u32(data+8);if(!p->startup_valid||!duration||profile>1u||u32(data+12))return 4;p->requested_profile=profile;
+ if(address==256u){if(size!=16u)return 5;if(APP_BAM&&p->bam.running)return 7;int32_t target=i32(data);uint32_t duration=fw_le32(data+4);
+  uint32_t profile=fw_le32(data+8);if(!p->startup_valid||!duration||profile>1u||fw_le32(data+12))return 4;p->requested_profile=profile;
   p->changed=target!=p->target||(APP_BAM&&p->bam.selected)||profile;int32_t q;if(!counts_q16(target,&q))return 4;
   /* fast10 (review F-5): disarmed, plan nothing here (the reference is stale and the commit ignores it); ARM plans from the shaft.
    * fast12 (owner, 2026-11-20: "RETARGET without a doubt ... just act as if its a new goal command"): a new target while a
@@ -289,7 +291,7 @@ uint8_t app_write(void *ctx,uint16_t address,uint16_t size,const uint8_t *data){
  if(address==64u){if(size!=1u)return 5;if(data[0])return 4;stop(s);return 0;}
  if(address==320u){if(s->enabled)return 7;return joint_configure(&s->control,data,size)?0:4;}
  #if APP_DAQ
- if(address==840u){if(size!=4u)return 5;uint32_t d=u32(data);if(d<1u||d>4u)return 4;if(s->enabled)return 7;s->daq_decimation=(uint8_t)d;s->daq_phase=0;s->ring_head=s->ring_count=0;return 0;}
+ if(address==840u){if(size!=4u)return 5;uint32_t d=fw_le32(data);if(d<1u||d>4u)return 4;if(s->enabled)return 7;s->daq_decimation=(uint8_t)d;s->daq_phase=0;s->ring_head=s->ring_count=0;return 0;}
  #endif
  /* 260 open-loop duty; fast16 264 output torque through the gear-train compensation, 268 raw motor torque (Nm Q24, any
   * value: the configured torque limit and the duty saturation apply). Each leaves the other mode; INT32_MIN to any of
@@ -310,10 +312,10 @@ uint8_t app_write(void *ctx,uint16_t address,uint16_t size,const uint8_t *data){
  if(address==336u){return joint_set_comp2(&s->control,data,size)?0:4;}
  if(address==340u){return joint_set_hpd(&s->control,data,size)?0:4;}
  #endif  /* demo5 candidate: high-pass damping */  /* demo4 candidate: duty-dependent b, near-stop inertia gate */
- if(address==848u){if(size!=12u)return 5;if(s->enabled)return 7;uint32_t cur=u32(data),temp=u32(data+4),vmax=u32(data+8);
+ if(address==848u){if(size!=12u)return 5;if(s->enabled)return 7;uint32_t cur=fw_le32(data),temp=fw_le32(data+4),vmax=fw_le32(data+8);
   if(cur>100000u||temp<20u||temp>100u||vmax<50u||vmax>80u)return 4;s->current_rms_limit_ma=cur;s->temp_limit_c=(uint8_t)temp;s->vmax_dv=(uint8_t)vmax;return 0;}
  if(address==832u){return 4; /* travel/speed guards removed */
-  if(size!=8u&&size!=12u)return 5;if(s->enabled||!joint_off(&s->control))return 7;uint32_t travel=u32(data),speed=u32(data+4),current=size==12u?u32(data+8):s->current_limit_ma;if(!travel||travel>INT32_MAX||!speed||speed>INT32_MAX||current>100000u)return 4;s->travel_limit=travel;s->speed_limit=speed;s->current_limit_ma=current;s->epoch++;return 0;}
+  if(size!=8u&&size!=12u)return 5;if(s->enabled||!joint_off(&s->control))return 7;uint32_t travel=fw_le32(data),speed=fw_le32(data+4),current=size==12u?fw_le32(data+8):s->current_limit_ma;if(!travel||travel>INT32_MAX||!speed||speed>INT32_MAX||current>100000u)return 4;s->travel_limit=travel;s->speed_limit=speed;s->current_limit_ma=current;s->epoch++;return 0;}
  return 7;
 }
 /* fast12 (owner, 2026-11-20: "perform recommended"): A0 reads never return bytes of the retained ROBOTIS loader
@@ -323,11 +325,28 @@ uint8_t app_write(void *ctx,uint16_t address,uint16_t size,const uint8_t *data){
 uint8_t app_flash_read(void *ctx,uint32_t address,uint16_t size,uint8_t *out){if(!ctx||!out||!size||size>96u)return 5;if(address<APP_PROGRAM_BASE||address>=0x08010000u||size>0x08010000u-address)return 4;for(uint16_t i=0;i<size;i++){uintptr_t a=(uintptr_t)address+i;uint32_t w=hw_read32(a&~(uintptr_t)3u);out[i]=(uint8_t)(w>>((a&3u)*8u));}return 0;}
 /* fast12: CRC-32 (IEEE 802.3, the same as zlib.crc32) of the whole loader region, 16 KiB. Only this one fixed-range digest
  * is offered: no address or length, so it says nothing about any part of the loader. ~4 ms in the main loop (nibble table). */
-uint32_t app_loader_crc32(void){
- static const uint32_t t[16]={0x00000000u,0x1db71064u,0x3b6e20c8u,0x26d930acu,0x76dc4190u,0x6b6b51f4u,0x4db26158u,0x5005713cu,
-                              0xedb88320u,0xf00f9344u,0xd6d6a3e8u,0xcb61b38cu,0x9b64c2b0u,0x86d3d2d4u,0xa00ae278u,0xbdbdf21cu};
- uint32_t c=0xffffffffu;
- for(uintptr_t a=APP_LOADER_BASE;a<APP_PROGRAM_BASE;a+=4u){uint32_t w=hw_read32(a);
-  for(unsigned k=0;k<4u;k++){c^=(uint8_t)(w>>(8u*k));c=(c>>4)^t[c&15u];c=(c>>4)^t[c&15u];}}
- return ~c;
+uint32_t app_loader_crc32(void)
+{
+    /* IEEE reflected nibble table: entries 0..7 have their high bit clear.
+     * For i < 8, T[2*i] = T[i] << 1 and T[2*i+1] = T[2*i] ^ T[1].
+     * The 64-byte table lives on the stack only for this boot check. */
+    uint32_t table[16];
+    table[0] = 0;
+    for (unsigned i = 0; i < 8u; ++i) {
+        uint32_t even = table[i] << 1;
+        table[2u * i] = even;
+        table[2u * i + 1u] = even ^ 0x1db71064u;
+    }
+    uint32_t crc = 0xffffffffu;
+    for (uintptr_t addr = APP_LOADER_BASE; addr < APP_PROGRAM_BASE; addr += 4u) {
+        crc ^= hw_read32(addr);
+        /* Two groups of four nibbles consume one little-endian word. */
+        for (unsigned k = 0; k < 2u; ++k) {
+            crc = (crc >> 4) ^ table[crc & 15u];
+            crc = (crc >> 4) ^ table[crc & 15u];
+            crc = (crc >> 4) ^ table[crc & 15u];
+            crc = (crc >> 4) ^ table[crc & 15u];
+        }
+    }
+    return ~crc;
 }

@@ -78,10 +78,6 @@ def test_no_private_paths():
     # Split these literals so the checks also scan this file.
     fragments = (
         ("/Use", "rs/"),
-        ("XL330-", "Firmware-Flash"),
-        ("neuro", "adaptive"),
-        ("Unit", "B"),
-        ("jor", "dan"),
     )
     markers = ["".join(parts).lower().encode() for parts in fragments]
     offenders = []

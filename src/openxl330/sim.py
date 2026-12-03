@@ -16,6 +16,14 @@ A servo only understands bytes sent at its own baud; anything else is line noise
 The loader emulation has no decoder: it boots only a bundled release's upload (images.plaintext_for);
 anything else is written as received and the servo comes up 'dead'. Its FA answers only for what an upload wrote.
 Read 1120 / 1136 and the A0 loader-region refusal (release 12 and later) are emulated on a bundled release only.
+Release 18 (ABI 6, fast18): 844 takes the seven stock rates (registers.BAUD_RATES); write 1148 saves the current
+confirmed rate in the settings log (the ID log page, shared with 1144; a full page is re-formatted keeping the other
+setting) and read 1148 reports it; the start-up rate is the saved one, else the device block's (codes 0..6), else 1M;
+when it is not 1M the servo listens at 1 Mbaud for 200 ms (1.5 s before release 18), and only a PING to its ID or to
+0xFE, or an accepted 844, keeps it there (before release 18 any valid frame does); read 1144 byte 7 reports the
+page's write protection (SimServo.log_wrp, 0x80 = reported, writable; 0x81..0x83 = protected: 1144 and 1148 answer 7).
+The logging images have no settings log (1148: write 7, read 4). Broadcast-ping replies whose 3 ms ID slots are
+shorter than a reply's wire time (below about 47 kbaud: 9600) overlap and corrupt each other, as on a real bus.
 
 Motion: a first-order position model. While ARMed the position follows the reference with a 10 ms lag and at most
 6 rad/s; open-loop duty drives it at duty x 11.1 rad/s. The rules follow FW231 (app.c, joint_control.c):
@@ -31,7 +39,13 @@ Motion: a first-order position model. While ARMed the position follows the refer
     INT32_MIN;
   * OFF, a latched fault, a reboot or an expired 'off' lease stop the model where it is (an expiry inside a long wait
     stops it at the expiry instant); an expired 'hold' lease acts like 260 INT32_MIN. Protection settings (848) are
-    volatile. Voltage and temperature faults can latch with torque OFF and can be cleared once conditions recover.
+    volatile. Voltage and temperature faults can latch with torque OFF and can be cleared once conditions recover. The
+    current overload runs the firmware's I2t filter (tau 2.05 s) on the measured current at all times and latches while
+    the RMS exceeds the limit (a clear answers 7 until it decays). SimServo.inject(voltage=, temperature=, current=)
+    sets those conditions; SimPort.servo(id) finds a servo on a Bus.simulated() bus.
+  * a logging image (release variant '-log') keeps the DAQ ring: a 32-record ring filled every `decimation` (840, 1..4)
+    ticks, ON or OFF, with the model stepped to each record's time; a full ring counts drops (status word 108); ARM
+    empties it and zeroes the drops; read 1536 pops records and zero-fills; the acceleration column reads 0.
   * release 16+ (a bundled release with ABI 4): 264 / 268 take a torque command (N*m Q24, compensated / raw) while
     configured, OFF or ARMed; INT32_MIN to 260, 264 or 268 leaves torque or duty mode (the shaft's position becomes the
     target); duty and torque exclude each other; a target (256) answers 7 in torque mode; OFF, a fault and an expired
@@ -53,10 +67,13 @@ import struct
 import time
 import zlib
 
-from . import images
+from . import images, models
 from ._protocol import framing
-from .registers import (CONFIG_MAGIC, DEVCFG_BYTES, DEVCFG_OFFSET, FW231_MARKER, MAX_REFERENCE_TICKS,
-                        MAX_TARGET_COUNTS, MIN_TARGET_COUNTS, encode_release_id, motion_model, parse_devcfg)
+from .errors import InvalidArgument
+from .registers import (BAUD_RATES, BAUD_SOURCES, BOOT_STATES, COMP_MAGIC, CONFIG_MAGIC, DEVCFG_BYTES, DEVCFG_OFFSET,
+                        FW231_MARKER, MAX_REFERENCE_TICKS, MAX_TARGET_COUNTS, MIN_TARGET_COUNTS, RATE_CODES,
+                        RESCUE_WINDOW_S, SAVE_BAUD_KIND, SAVE_BAUD_MAGIC, encode_release_id, motion_model,
+                        parse_devcfg)
 
 BANNER = b'\r\nROBOTIS bootloader v6\r\nRDP : Yes\r\n'
 COUNTS_PER_RAD = 4096 / (2 * math.pi)
@@ -74,6 +91,8 @@ SIM_LOADER = bytes((i * 7 + 3) & 0xFF for i in range(0x4000 - 4)) + bytes.fromhe
 _DEVCFG = slice(0x4000 + DEVCFG_OFFSET, 0x4000 + DEVCFG_OFFSET + DEVCFG_BYTES)
 ID_LOG_PAGE = 0xD800                # fast17+ ID log: the last program page 0x0800D800..0x0800DFFF
 ID_LOG_RECORDS = 255                # 2048-byte page: an 8-byte header, then 8-byte records
+FAST17_RESCUE_S = 1.5               # the start-up window before release 18
+PING_SLOT_S = 0.003                 # broadcast ping: ID x 3 ms
 _Q16_MAX = (1 << 31) - 1
 
 
@@ -97,6 +116,31 @@ def _reference_fits(start, goal, ticks, linear):
     ticks_squared = ticks * ticks
     accel = (abs(delta) * 4000000 + ticks_squared // 2) // ticks_squared
     return speed * 2 <= _Q16_MAX and accel * 6 <= _Q16_MAX
+
+
+REST_SUPPLY_MV, REST_TEMPERATURE_C = 5000, 31     # what a simulated servo reports unless a test or inject() says else
+I2T_TAU = 4096 / 2000                             # s: the firmware's I^2 filter (1/4096 per 2 kHz tick)
+_KEEP = object()
+DAQ_RECORD_BYTES, DAQ_RING_RECORDS = 32, 32       # app.h APP_RECORD_BYTES, APP_RING_RECORDS
+
+
+def stock_servo(servo_id, *, seed=1, version=53, baud_index=1, model=1200):
+    """A factory XL330 on ROBOTIS stock firmware at `servo_id` (its EEPROM ID): V53, 57600 baud (baud_index 1) by
+    default, the versions openxl330 installs over and lets stay on the bus as a bystander."""
+    eeprom = default_eeprom(servo_id, baud_index=baud_index)
+    eeprom[0:2] = struct.pack('<H', model)
+    eeprom[6] = version
+    return SimServo(servo_id, mode='stock', seed=seed, eeprom=eeprom)
+
+
+def _valid_comp(data):
+    """joint_set_comp: 40 bytes ending in CMP1, every word within the firmware's bounds."""
+    if len(data) != 40:
+        return False
+    c0, c1, b, ja, veps, boost, ticks, jfb, flags, magic = struct.unpack('<6iIiII', data)
+    return (magic == COMP_MAGIC and 0 <= jfb <= 83886 and flags & 0xFF <= 7 and not flags >> 9
+            and 0 <= c0 <= 1677722 and 0 <= c1 <= 65536 and 0 <= b <= 3277 and 0 <= ja <= 167772
+            and not ((c0 or c1) and veps < 655) and veps <= 327680 and 0 <= boost <= 5033165 and ticks <= 40)
 
 
 def _valid_gains(kp, kd):
@@ -197,7 +241,10 @@ class SimServo:
         self.version = None
         self.release_override = dict(release_id) if release_id else None   # stands in for an unbundled release
         self.id_log = []                # fast17+ ID log records (page 0x0800D800); lives in flash: survives resets
+        self.baud_log = []              # fast18+ saved-rate records (stock codes, 0xFF = cleared), on the same page
+        self.log_wrp = 0x80             # fast18+ read 1144 byte 7: reported, the page is writable (0x81..0x83 protected)
         self.loader_erases_region = loader_erases_region   # an upload erases the whole region, not only its pages
+        self.banner_wire = None   # tests: the exact bytes the host receives as the loader banner (None: the usual; kept across resets)
         self.mode = mode
         self.reset(mode)
 
@@ -222,8 +269,11 @@ class SimServo:
         self.configured = False                                                 # 320 written since this boot
         self.target_counts, self.duration_ticks, self.target_profile = round(self.position), 2000, 0   # stored target
         self.protect = (1000, 65, 70)                                            # 848: current mA, temperature C, volts x10
-        self.temperature_c = getattr(self, 'temperature_c', 31)
-        self.supply_mv = getattr(self, 'supply_mv', 5000)
+        self.temperature_c = getattr(self, 'temperature_c', REST_TEMPERATURE_C)
+        self.supply_mv = getattr(self, 'supply_mv', REST_SUPPLY_MV)
+        self.injected_ma = getattr(self, 'injected_ma', None)                    # inject(current=...): a condition
+        self.i2, self.i2_t = 0.0, None                                           # I2t mean square mA^2 (RAM)
+        self.daq_decimation, self.daq_ring, self.daq_drops, self.daq_next = 4, [], 0, None   # logging images (RAM)
         self.loader_text = 'banner'; self.encoded = bytearray(); self.upload_size = 0
         self._pending_baud = None
         self.release_id, self.loader_private = None, False                      # set below for a bundled release
@@ -239,8 +289,13 @@ class SimServo:
             self.release_id = (dict(self.release_override) if self.release_override else self._release_id(program)
                                ) if self.version else None
             self.loader_private = self.release_id is not None                   # fast12+: read 1136, no loader A0
-            d = parse_devcfg(bytes(self.flash[_DEVCFG])) if self.version else {}
-            self.boot_baud = d.get('boot_baud', 1000000) if d.get('state') in ('default', 'override') else 1000000
+            d = parse_devcfg(bytes(self.flash[_DEVCFG]), all_rates=self._fast18()) if self.version else {}
+            block = d.get('boot_baud', 1000000) if d.get('state') in ('default', 'override') else 1000000
+            saved = self._saved_code()
+            if saved is not None:                                              # fast18: log > device block > 1M
+                self.boot_baud, self.boot_source = BAUD_RATES[saved], 'log'
+            else:
+                self.boot_baud, self.boot_source = block, 'devcfg' if block != 1000000 else 'default'
             self.boot_state = 'waiting' if self.boot_baud != 1000000 else 'none'
             self.boot_since = self.clock.t if self.clock else 0.0
             self.baud = 1000000
@@ -249,11 +304,15 @@ class SimServo:
         if self._vprot_capable():
             self.protect = (1000, 65, 80)                                        # 8.0 V default (fast17 rev b)
 
-    COMP2 = struct.pack('<10I', 68451, 20054, 1401, 6375, 3277, 0, 0, 9040, 0x102, 0x31504d43)
 
     def _power_up_comp(self):
-        """The comp image carries its power-up table (app_comp_default) in .rodata."""
-        return self.COMP2 if self.COMP2 in bytes(self.flash[0x4000:0xE000]) else bytes(40)
+        """The comp image carries its power-up table (app_comp_default, M288 or M077) in .rodata."""
+        program = bytes(self.flash[0x4000:0xE000])
+        for words in (models.M288.comp_default, models.M077.comp_default):
+            table = struct.pack('<10I', *words, COMP_MAGIC)
+            if table in program:
+                return table
+        return bytes(40)
 
     @staticmethod
     def _release_id(program):
@@ -270,6 +329,34 @@ class SimServo:
         return (self.mode == 'app' and bool(self.release_id) and self.release_id['number'] >= 17
                 and self.release_id['abi'] >= 5 and not self.release_id['variant'].endswith('-log'))   # no room in
                                                                                                     # logging builds
+
+    def _fast18(self):
+        """Release 18 (ABI 6): the seven rates, the 200 ms window, the WRP report."""
+        return (self.mode == 'app' and bool(self.release_id) and self.release_id['number'] >= 18
+                and self.release_id['abi'] >= 6)
+
+    def _has_settings_log(self):
+        """fast18+ performance images: register 1148 and the saved rate (the logging builds have no log page)."""
+        return self._fast18() and self._has_id_log()
+
+    def _saved_code(self):
+        return self.baud_log[-1] if self._has_settings_log() and self.baud_log and self.baud_log[-1] != 0xFF else None
+
+    def _log_formatted(self):
+        return bool(self.id_log or self.baud_log)
+
+    def _log_commit(self, kind, value):
+        """One settings-log record ('id' or 'baud'), OFF only; a full page is erased first (fast18 writes the other
+        setting back). 0, or the firmware's error 7 (armed, or the page is write-protected)."""
+        if self.enabled or (self._fast18() and self.log_wrp & 3):
+            return 7
+        if len(self.id_log) + len(self.baud_log) >= ID_LOG_RECORDS:
+            keep_id = self.id_log[-1:] if self._fast18() and self.id_log[-1:] != [0xFF] else []
+            keep_baud = self.baud_log[-1:] if self.baud_log[-1:] != [0xFF] else []
+            self.id_log = [] if kind == 'id' else keep_id
+            self.baud_log = [] if kind == 'baud' else keep_baud
+        (self.id_log if kind == 'id' else self.baud_log).append(value)
+        return 0
 
     def _logged_id(self):
         return self.id_log[-1] if self._has_id_log() and self.id_log and self.id_log[-1] != 0xFF else None
@@ -307,8 +394,11 @@ class SimServo:
                     self._off()
                 else:
                     self._here(expiry)                                           # the firmware writes 260 INT32_MIN
+        if self._daq_capable():
+            self._daq_advance(now)
         self._model(now)
-        if self.mode == 'app' and getattr(self, 'boot_state', 'none') == 'waiting' and now - self.boot_since >= 1.5:
+        window = RESCUE_WINDOW_S if self._fast18() else FAST17_RESCUE_S
+        if self.mode == 'app' and getattr(self, 'boot_state', 'none') == 'waiting' and now - self.boot_since >= window:
             self.baud_prev, self.baud, self.boot_state = self.baud, self.boot_baud, 'switched'
             self.switches += 1
         if self.mode == 'app' and self.baud_unconfirmed and now - self.baud_since >= 2.0:
@@ -332,7 +422,7 @@ class SimServo:
         if not (self.release_id and self.release_id['number'] >= 17):
             e[0:2] = struct.pack('<H', 1200)                 # before fast17 PING hard-codes 1200; fast17+ the NV model
         e[6] = self.version
-        e[7] = self.effective_id(); e[8] = {1000000: 3, 2000000: 4, 3000000: 5}[self.baud]
+        e[7] = self.effective_id(); e[8] = RATE_CODES[self.baud]
         return bytes(e)
 
     def stock_table(self):
@@ -385,8 +475,10 @@ class SimServo:
     def status_words(self):
         uptime = int((self.clock.t - self.boot_t) * 1e6) & 0xFFFFFFFF if self.clock else 5678
         pos = round(self.position)
+        drops, queued = (self.daq_drops, len(self.daq_ring)) if self._daq_capable() else (0, 0)
         return struct.pack('<17I', self.enabled, not self.faults, 1, self._warnings(), self.faults, 0, 1234, uptime,
-                           pos & 0xFFFFFFFF, round(self.motion_v * 1000) & 0xFFFFFFFF, 210, 0, 500 << 16, 3456,
+                           pos & 0xFFFFFFFF, round(self.motion_v * 1000) & 0xFFFFFFFF, 210, drops,
+                           queued | 500 << 16, 3456,
                            pos % 4096, self.supply_mv | (12 << 16), self.temperature_c)
 
     # ---------------------------------------------------------- the motion model
@@ -397,7 +489,56 @@ class SimServo:
             return False
         self.enabled, self.model_t = 1, now
         self.profile = (self.position, float(self.target_counts), now, self.duration_ticks / 2000.0, int(linear))
+        if self._daq_capable():                                                  # app.c ARM: ring and drops zeroed
+            self.daq_ring, self.daq_drops, self.daq_next = [], 0, now + self.daq_decimation / 2000
         return True
+
+    # ---------------------------------------------------------- the DAQ ring (logging images)
+    def _daq_capable(self):
+        return self.mode == 'app' and bool(self.release_id) and self.release_id['variant'].endswith('-log')
+
+    def _daq_advance(self, now):
+        """app_record_applied: a record every `decimation` ticks, ON or OFF; a full ring counts a drop instead. The
+        records due since the last request are made in order, the model stepped to each one's time."""
+        period = self.daq_decimation / 2000
+        if self.daq_next is None:
+            self.daq_next = now + period
+            return
+        if now < self.daq_next:
+            return
+        due = int((now - self.daq_next) / period + 1e-9) + 1
+        room = max(0, DAQ_RING_RECORDS - len(self.daq_ring))
+        for k in range(min(due, room)):
+            t = self.daq_next + k * period
+            self._model(t)
+            self.daq_ring.append(self._daq_record(t))
+        self.daq_drops += max(0, due - room)
+        self.daq_next += due * period
+
+    def _request_q24(self, t):
+        """The output-torque request after the configured limit (the PD output, no compensation share), and whether
+        the limit clipped it."""
+        limit = struct.unpack_from('<I', self.config, 16)[0] if self.config else 2 << 24
+        if self.tau_mode:
+            request = self.tau_q24
+        elif self.enabled and self.profile is not None and self.gains:
+            error = (self._reference(t) - self.position) / COUNTS_PER_RAD
+            v_ref = (self._reference(t + 0.0005) - self._reference(t - 0.0005)) / 0.001 / COUNTS_PER_RAD
+            kp, kd = self.gains                                                # firmware: kp*e + kd*(v_ref - v_hat)
+            request = round((kp * error + kd * (v_ref - self.motion_v)) * 256)  # Q16 gains x rad -> Q24 N*m
+        else:
+            request = 0
+        return max(-limit, min(limit, request)), abs(request) > limit
+
+    def _daq_record(self, t):
+        tracking = self.enabled and self.profile is not None and not self.tau_mode and self.duty is None
+        q = self._reference(t) if tracking else self.position
+        v = (self._reference(t + 0.0005) - self._reference(t - 0.0005)) / 0.001 if tracking else 0.0
+        torque, limited = self._request_q24(t)
+        flags = (2 if self.saturated else 0) | (8 if limited else 0) | (0x8000 if self.faults else 0)
+        return struct.pack('<Ii4ihhhH', int(t * 1e6) & 0xFFFFFFFF, round(self.position), round(q * 411775 / 4096),
+                           round(v * 411775 / 4096), round(self.motion_v * 65536), torque, self.motion_pwm,
+                           self.motion_pwm, 0, flags)
 
     def _here(self, now):
         """260 INT32_MIN: open loop off; the current position becomes the target and, while ARMed, the reference."""
@@ -455,15 +596,58 @@ class SimServo:
         return 1 if self.warn_high else 0
 
     def _protection_fault(self):
-        """Return the current voltage or temperature fault, in firmware priority order."""
-        _, temp_c, vmax_dv = self.protect
+        """Return the current voltage, temperature or current-overload fault, in firmware priority order."""
+        limit_ma, temp_c, vmax_dv = self.protect
         if (getattr(self, 'vprot', 1) and self.supply_mv > vmax_dv * 100) or self.supply_mv < 3500:
             return 8
-        return 16 if self.temperature_c >= temp_c else 0
+        if self.temperature_c >= temp_c:
+            return 16
+        return 4 if limit_ma and self.i2 > limit_ma * limit_ma else 0
+
+    def _current_ma(self):
+        """The current the ADC would measure: an injected one while the bridge drives, else the model's."""
+        return self.injected_ma if self.injected_ma is not None and self.enabled else self.motion_current
+
+    def _i2t(self, now):
+        """app.c: i2 += I^2 - i2/4096 every 2 kHz tick, a first-order filter of I^2 with tau 2.048 s, all the time."""
+        last = self.i2_t
+        if last is not None and now <= last:
+            return
+        self.i2_t = now
+        if last is not None:
+            cur = self._current_ma() if self.enabled else 0
+            self.i2 += (cur * cur - self.i2) * (1.0 - math.exp(-(now - last) / I2T_TAU))
+
+    def inject(self, *, voltage=_KEEP, temperature=_KEEP, current=_KEEP):
+        """Fault injection: set a condition the simulated sensors report from now on (it stays through reboots, like
+        the real supply or room). voltage: the supply in V (None: back to 5.0 V); temperature: degrees C (None: back
+        to 31); current: the motor current in A while the servo is enabled (None: back to the motion model's). The
+        firmware rules then apply: a voltage outside 3.5 V..the upper limit or a temperature at the limit latches its
+        fault and turns the servo OFF; a current is integrated by the I2t filter (tau 2.05 s) and trips once the RMS
+        exceeds the limit (1.0 A: 1.5 A trips after about 1.2 s)."""
+        def amount(value, what):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise InvalidArgument(f'inject {what}={value!r}: use a finite number >= 0, or None')
+            return value
+        if voltage is not _KEEP:
+            voltage = REST_SUPPLY_MV if voltage is None else round(amount(voltage, 'voltage') * 1000)
+        if temperature is not _KEEP:
+            temperature = REST_TEMPERATURE_C if temperature is None else round(amount(temperature, 'temperature'))
+        if current is not _KEEP:
+            current = None if current is None else round(amount(current, 'current') * 1000)
+        if self.clock is not None:
+            self.tick(self.clock.t)                                              # up to now under the old conditions
+        if voltage is not _KEEP:
+            self.supply_mv = voltage
+        if temperature is not _KEEP:
+            self.temperature_c = temperature
+        if current is not _KEEP:
+            self.injected_ma = current
 
     def _model(self, now):
         if self.mode != 'app':
             return
+        self._i2t(now)
         self.faults |= self._protection_fault()
         if self.faults and self.enabled:
             self._off()
@@ -514,13 +698,14 @@ class SimServo:
         if (a, n) == (1000, 64):
             st = parse_devcfg(bytes(self.flash[_DEVCFG]))['state']
             w0 = (self.effective_id() | (self.eeprom[7] << 8) | (('default', 'override', 'invalid', 'absent').index(st) << 16)
-                  | ({1000000: 3, 2000000: 4, 3000000: 5}[self.boot_baud] << 18)
-                  | (('none', 'waiting', 'switched', 'rescued').index(self.boot_state) << 21)
+                  | (RATE_CODES[self.boot_baud] << 18)
+                  | (BOOT_STATES.index(self.boot_state) << 21)
                   | ((self.release_id['abi'] if self.release_id else 2) << 24))
             c = self.counts
             return 0, struct.pack('<16I', w0, self.baud | (1 if self.baud_unconfirmed else 0), c['pe'], c['fe'], c['ne'], c['ore'],
                                   c['rx_overflow'], c['tx_abort'], 0, 0, 0, 0, 0, 0, 0, (self.switches & 0xFFFF) | (self.reverts << 16))
         if a == 1064 and n in (16, 24, 32, 48, 52):
+            if n > 24 and self._has_settings_log(): return 5, b''   # fast18 performance images: 16 and 24 B only
             later = self.release_id and self.release_id['number'] >= 13
             details = (0, 0, 0, 0) if later else (175, 2 | (64 << 16), 310, 6)
             timing = struct.pack('<13I', 180, 0 if later else 420, 160, 14, 1900, 0,
@@ -533,8 +718,13 @@ class SimServo:
             override = parse_devcfg(bytes(self.flash[_DEVCFG]))['state'] == 'override'
             source = 2 if self._logged_id() is not None else 1 if override else 0
             logged = self._logged_id()
-            return 0, struct.pack('<BBHHH', 0xFF if logged is None else logged, source, len(self.id_log),
-                                  ID_LOG_RECORDS - len(self.id_log), 0)
+            used = len(self.id_log) + len(self.baud_log)
+            return 0, struct.pack('<BBHHBB', 0xFF if logged is None else logged, source, used, ID_LOG_RECORDS - used,
+                                  int(self._log_formatted()), self.log_wrp if self._fast18() else 0)
+        if (a, n) == (1148, 4) and self._has_settings_log():                   # fast18+ saved rate
+            saved = self._saved_code()
+            return 0, bytes([0xFF if saved is None else saved, RATE_CODES[self.boot_baud],
+                             BAUD_SOURCES.index(self.boot_source), BOOT_STATES.index(self.boot_state)])
         if (a, n) == (1120, 16) and self.release_id:                           # fast12+ release ID
             return 0, encode_release_id(**self.release_id)
         if (a, n) == (1136, 8) and self.loader_private:                         # fast12+: the loader's CRC-32 only
@@ -545,10 +735,11 @@ class SimServo:
             return 0, struct.pack('<3I', w0, self.hang_reboots, 0)
         if (a, n) == (1088, 20):
             tm, to = motion_model(self.motion_pwm, self.supply_mv / 1000, self.motion_v, enabled=bool(self.enabled))
-            cur = -self.motion_current if self.motion_pwm < 0 else self.motion_current
+            cur = -self._current_ma() if self.motion_pwm < 0 else self._current_ma()
             return 0, struct.pack('<iiiihh', round(self.position), round(self.motion_v * 65536), round(tm * 2 ** 24),
                                   round(to * 2 ** 24), cur, self.motion_pwm)
-        if (a, n) in ((1080, 16), (1080, 24), (1080, 32), (1080, 48)):
+        if (a, n) in ((1080, 16), (1080, 24), (1080, 32), (1080, 48)) and not self._has_settings_log():
+            # fast18: read 1080 is a logging-build read (a performance image does not know it)
             w = struct.pack('<12I', self.gap_us | (self.fast_start << 31), self.fast_sent, self.fast_abandoned, 0, self.irq_started, 14,
                             self.fast_armed, 0, self.fsr_seen, self.fsr_rows, 0, 0)
             return 0, w[:n]
@@ -556,31 +747,27 @@ class SimServo:
             L = self.lease; now = self.clock.t if self.clock else 0.0
             return 0, struct.pack('<4I', L['ms'], L['action'], L['state'] | (L['expiries'] << 8), int((now - L['last']) * 1000) if L['state'] == 1 else 0)
         if (a, n) == (856, 24): return 0, bytes(24)
+        if a == 1536 and self._daq_capable():
+            if not n or n > 384 or n % DAQ_RECORD_BYTES: return 5
+            k = n // DAQ_RECORD_BYTES
+            out, self.daq_ring = self.daq_ring[:k], self.daq_ring[k:]
+            return 0, b''.join(out) + bytes(n - DAQ_RECORD_BYTES * len(out))
+        if (a, n) == (840, 4) and self._daq_capable(): return 0, struct.pack('<I', self.daq_decimation)
+        if (a, n) == (600, 32) and self._daq_capable():
+            return 0, struct.pack('<8I', 0x31424450, 1, 500, 1, 48, 0x20261116, 1536, DAQ_RECORD_BYTES | DAQ_RING_RECORDS << 16)
         if (a, n) == (848, 16):
-            rms = self.motion_current if self.enabled else 0
-            return 0, struct.pack('<4I', *self.protect, rms)
+            return 0, struct.pack('<4I', *self.protect, round(math.sqrt(self.i2)))
         if (a, n) == (1048, 32): return 0, bytes(self.flash[_DEVCFG])
         if (a, n) == (256, 16): return 0, struct.pack('<iIII', self.target_counts, self.duration_ticks, 0, 0)
         if (a, n) == (704, 56):
             prefix = struct.pack('<3I2i', self.token, self.config_epoch, int(self.configured), *(self.gains or (0, 0)))
             detail = self.config[12:40] + struct.pack('<2I', self.config[40] & 1, 0) if self.config else bytes(36)
             return 0, prefix + detail
-        if (a, n) == (324, 40): return 0, self.comp
+        if (a, n) == (324, 40): return 0, self.comp[:36] + struct.pack('<i', 0)   # word 9: comp torque (none here)
         if (a, n) == (640, 64):
             w = [0] * 16
-            limit = struct.unpack_from('<I', self.config, 16)[0] if self.config else 2 << 24
-            if self.tau_mode:
-                request = self.tau_q24
-            elif self.enabled and self.profile is not None and self.gains:      # the PD output (no compensation share)
-                now = self.clock.t if self.clock else 0.0
-                error = (self._reference(now) - self.position) / COUNTS_PER_RAD
-                v_ref = (self._reference(now + 0.0005) - self._reference(now - 0.0005)) / 0.001 / COUNTS_PER_RAD
-                kp, kd = self.gains                                            # firmware: kp*e + kd*(v_ref - v_hat)
-                request = round((kp * error + kd * (v_ref - self.motion_v)) * 256)   # Q16 gains x rad -> Q24 N*m
-            else:
-                request = 0
-            w[4] = max(-limit, min(limit, request))                            # after the configured limit
-            w[9] = (2 if getattr(self, 'saturated', False) else 0) | (8 if abs(request) > limit else 0)
+            w[4], limited = self._request_q24(self.clock.t if self.clock else 0.0)   # after the configured limit
+            w[9] = (2 if getattr(self, 'saturated', False) else 0) | (8 if limited else 0)
             w[5] = (self.motion_pwm & 0xFFFF) | (self.motion_pwm & 0xFFFF) << 16       # commanded | applied duty
             w[10], w[11] = self.target_counts & 0xFFFFFFFF, self.duration_ticks
             w[13] = (int(self._moving(self.clock.t if self.clock else 0.0)) | (self.duty is not None) << 1
@@ -605,10 +792,13 @@ class SimServo:
             if broadcast: return 0                                   # any 0xFE-addressed 1144 is ignored
             if len(data) != 8: return 5
             if data[:4] != b'SID1' or data[5:] != bytes(3) or data[4] in (253, 254): return 4
-            if self.enabled: return 7
-            if len(self.id_log) >= ID_LOG_RECORDS:
-                self.id_log = []                                     # a full page is erased, then the record written
-            self.id_log.append(data[4]); return 0
+            return self._log_commit('id', data[4])
+        if a == 1148 and self._has_settings_log():
+            if len(data) != 8: return 5
+            if (data[:4] != SAVE_BAUD_MAGIC or data[4] != SAVE_BAUD_KIND or data[6:] != bytes(2)
+                    or data[5] not in (0xFF, RATE_CODES[self.baud])): return 4
+            if self.baud_unconfirmed or self._pending_baud or self.boot_state == 'waiting': return 7
+            return self._log_commit('baud', data[5])
         if a == 1076:
             if len(data) != 1: return 5
             if L['state'] == 1 and not broadcast: L['last'] = now
@@ -636,8 +826,10 @@ class SimServo:
             self.faults = 0; return 0
         if a == 844 and len(data) == 4:
             v = struct.unpack('<I', data)[0]
-            if v not in (1000000, 2000000, 3000000): return 4
+            if v not in (BAUD_RATES if self._fast18() else (1000000, 2000000, 3000000)): return 4
             if self.baud_unconfirmed: return 7
+            if self._fast18() and self.boot_state == 'waiting':
+                self.boot_state = 'rescued'                          # fast18 P1-B1: the host has taken the rate
             return self._switch(v) if v != self.baud else 0
         if a == 256:
             if len(data) != 16: return 5
@@ -672,7 +864,16 @@ class SimServo:
                 self.tau_mode, self.tau_q24, self.duty = (1 if a == 264 else 2), v, None
             if L['state'] == 1 and not broadcast: L['last'] = now
             return 0
-        if a == 324 and len(data) == 40: self.comp = bytes(data); return 0
+        if a == 324:
+            if not _valid_comp(data): return 4
+            self.comp = bytes(data); return 0
+        if a == 840 and self._daq_capable():
+            if len(data) != 4: return 5
+            d = struct.unpack('<I', data)[0]
+            if not 1 <= d <= 4: return 4
+            if self.enabled: return 7
+            self.daq_decimation, self.daq_ring, self.daq_next = d, [], now + d / 2000
+            return 0
         if a == 848:
             if len(data) != 12: return 5
             if self.enabled: return 7
@@ -685,6 +886,7 @@ class SimServo:
             gains = struct.unpack('<ii', data)
             if not _valid_gains(*gains): return 4
             self.gains = gains; return 0
+        if a in (1064, 1080, 1084) and self._has_id_log(): return 4   # fast17+: logging-build test writes only
         if a == 1064 and len(data) == 4: return 0 if data == bytes(4) else 4
         if a == 1080:
             if len(data) != 4: return 5
@@ -718,11 +920,12 @@ class SimServo:
             self.baud_prev, self.baud, self.baud_since, self.baud_unconfirmed = self.baud, v, clock(), True
             self._pending_baud = None; self.switches += 1
 
-    def heard_valid_frame(self):
+    def heard_valid_frame(self, f=None, me=None):
         if self.mode == 'app':
             self.baud_unconfirmed = False
-            if self.boot_state == 'waiting':
-                self.boot_state = 'rescued'      # a host at 1 Mbaud within 1.5 s of power-up
+            if self.boot_state == 'waiting' and (not self._fast18() or (
+                    f is not None and f['instruction'] == 1 and f['id'] in (me, 0xFE))):
+                self.boot_state = 'rescued'      # a host at 1 Mbaud in the window (fast18: a PING to us / broadcast)
 
     def flash_write(self, address, data):
         end = address + len(data)
@@ -732,7 +935,7 @@ class SimServo:
         self.flash[address:end] = data
         self.max_write = max(self.max_write or 0, end)
         if self.loader_erases_region or end > ID_LOG_PAGE:
-            self.id_log = []                                     # the log page was erased (or programmed over)
+            self.id_log, self.baud_log = [], []                  # the log page was erased (or programmed over)
 
     # ---------------------------------------------------------- frames
     def on_frame(self, f, clock):
@@ -744,7 +947,7 @@ class SimServo:
             return None
         sid, bc, ins, p = f['id'], f['id'] == 0xFE, f['instruction'], f['params']
         me = self.effective_id()
-        self.heard_valid_frame()
+        self.heard_valid_frame(f, me)
         if ins == 0x8A and self.mode == 'app':
             self.fsr_seen += 1                                               # CRC-valid 0x8A parsed
         if sid != me and not bc:
@@ -890,14 +1093,48 @@ def parse_requests(data):
     return out
 
 
+# Bus.simulated(latency=...): per-exchange adapter delay in seconds (USB-CDC BusLinker ~1.5 ms; an FTDI U2D2 on the
+# macOS driver ~16 ms from its latency timer), on top of the wire time at 10 bits per byte.
+ADAPTER_LATENCY = {'buslinker': 0.0015, 'u2d2': 0.016}
+
+
+def adapter_latency(latency) -> float:
+    """Seconds per exchange for an adapter name in ADAPTER_LATENCY or a number of seconds >= 0."""
+    from .errors import InvalidArgument
+    if isinstance(latency, str):
+        if latency.lower() in ADAPTER_LATENCY:
+            return ADAPTER_LATENCY[latency.lower()]
+        raise InvalidArgument(f'latency {latency!r}: use one of {sorted(ADAPTER_LATENCY)} or seconds >= 0')
+    if isinstance(latency, bool) or not isinstance(latency, (int, float)) or not math.isfinite(latency) or latency < 0:
+        raise InvalidArgument(f'latency {latency!r}: use one of {sorted(ADAPTER_LATENCY)} or seconds >= 0')
+    return float(latency)
+
+
+def adapter_delay(latency, baudrate, nbytes) -> float:
+    """Wall time of one exchange that moves `nbytes` on the wire: the adapter latency plus 10 bits per byte."""
+    return adapter_latency(latency) + nbytes * 10 / baudrate
+
+
 class SimPort:
     """pyserial-like port shared by all SimServos. Its name (pyserial's `port`) is "SIM", so recovery commands read
     `openxl330 recover --port SIM ...`."""
 
     port = "SIM"
 
-    def __init__(self, servos, clock=None):
+    def servo(self, servo_id) -> 'SimServo':
+        """The simulated servo answering at servo_id (stock: its EEPROM ID; FW231: the ID it runs at), for fault
+        injection (SimServo.inject) and tests. InvalidArgument when none or several do."""
+        found = [s for s in self.servos if s.effective_id() == servo_id]
+        if len(found) != 1:
+            raise InvalidArgument(f'simulated servo ID {servo_id!r}: {len(found)} servos answer there '
+                                  f'(IDs here: {sorted({s.effective_id() for s in self.servos})})')
+        return found[0]
+
+    def __init__(self, servos, clock=None, latency=None):
         self.servos = list(servos)
+        # None: instant (the default). Otherwise every write costs its wire time in real time, and one that gets
+        # a reply also the adapter latency and the reply's wire time (see adapter_delay).
+        self.latency = None if latency is None else adapter_latency(latency)
         self.clock = clock or FakeClock()
         for s in self.servos:
             s.clock = self.clock
@@ -908,6 +1145,9 @@ class SimPort:
         # Opt-in: broadcast-ping replies arrive in their slots (ID x 3 ms after the request) instead of at once, so a
         # host window that ends early sees the later ones as unsolicited bytes. Default off.
         self.ping_slots = False
+        # Opt-in: every reply arrives after its wire time at the current baud (the request's bytes, then the replies'
+        # one after another), delivered only if the host is still at that baud. Default off: replies arrive at once.
+        self.wire_time = False
         self.timed = []              # (release time, baud, bytes): slot replies, delivered only if the host is still at that baud
 
     @property
@@ -929,7 +1169,8 @@ class SimPort:
             s.tick(self.clock.t)
             if s.mode == 'loader' and s.pending_banner and self.baudrate == 57600:
                 s.pending_banner = False
-                self.rx += b'\x00\xf0' + BANNER          # first bytes garbled by the baud change
+                # first bytes garbled by the baud change; banner_wire replays a recorded banner instead
+                self.rx += b'\x00\xf0' + BANNER if s.banner_wire is None else bytes(s.banner_wire)
 
     def read(self, n=1):
         self._banners()
@@ -946,6 +1187,15 @@ class SimPort:
         pass
 
     def write(self, data):
+        if self.latency is None:
+            return self._write_now(data)
+        before = len(self.rx)
+        n = self._write_now(data)
+        replied = max(0, len(self.rx) - before)
+        time.sleep((self.latency if replied else 0.0) + (len(bytes(data)) + replied) * 10 / self.baudrate)
+        return n
+
+    def _write_now(self, data):
         data = bytes(data)
         self.tx_log.append((self.baudrate, data))
         for s in self.servos:
@@ -989,8 +1239,15 @@ class SimPort:
             for key, s, raw in keyed:
                 groups.setdefault(key, []).append(raw)
             replies = [(key, v[0] if len(v) == 1 else self._collide(v)) for key, v in sorted(groups.items())]
+            if item['id'] == 0xFE and item['instruction'] == 1:
+                replies = self._slot_overlaps(replies)
             if self.ping_slots and item['id'] == 0xFE and item['instruction'] == 1:
                 self.timed += [(self.clock.t + 0.0005 + key * 0.003, self.baudrate, raw) for key, raw in replies]
+            elif self.wire_time:
+                t = self.clock.t + len(data) * 10 / self.baudrate
+                for _, raw in replies:
+                    t += len(raw) * 10 / self.baudrate
+                    self.timed.append((t, self.baudrate, raw))
             else:
                 self._emit([raw for _, raw in replies])
             for _, s, _ in keyed:
@@ -1010,6 +1267,23 @@ class SimPort:
     def _emit(self, chunks):
         for c in chunks:
             self.rx += c
+
+    def _slot_overlaps(self, replies):
+        """Broadcast-ping replies start ID x 3 ms after the request; one that is still on the wire when the next slot
+        starts (14 bytes take 14.6 ms at 9600) corrupts it."""
+        out, group, end, first = [], [], 0.0, None
+        for key, raw in replies:
+            start = key * PING_SLOT_S
+            if group and start < end:
+                group.append(raw)
+            else:
+                if group:
+                    out.append((first, group[0] if len(group) == 1 else self._collide(group)))
+                group, first = [raw], key
+            end = max(end, start + len(raw) * 10 / self.baudrate)
+        if group:
+            out.append((first, group[0] if len(group) == 1 else self._collide(group)))
+        return out
 
     @staticmethod
     def _collide(replies):

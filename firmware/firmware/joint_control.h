@@ -76,6 +76,9 @@ typedef struct {int16_t pwm;int32_t nominal_q24;uint32_t flags;} joint_plan;
 #define JC_KP_MAX_Q16 (INT32_C(50)<<16)       /* 50 Nm/rad */
 #define JC_KD_MAX_Q16 (INT32_C(2)<<16)        /* 2 Nm*s/rad */
 #define JC_TORQUE_LIMIT_MAX_Q24 (UINT32_C(2)<<24) /* 2 Nm */
+/* Both joint_init and the enclosing app_state initializer clear all state
+ * before applying the nonzero power-up defaults. */
+static inline void joint_init_zeroed(joint_control *s) { s->terminal = true; }
 void joint_init(joint_control *);
 bool joint_off(const joint_control *);
 void joint_reseed(joint_control *,int64_t y_q16,int64_t y_old_q16,uint32_t gap);   /* fast17: sensor reacquire */

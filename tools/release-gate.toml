@@ -1,0 +1,285 @@
+# Release gate config for github.com/Jdowdy05/openxl330 (public) and its PyPI distributions.
+#
+# Every entry carries a `why`. The gate refuses entries without one. Paths are repo-relative globs:
+# '*' and '?' stay inside one path segment, '**' crosses segments, '{a,b}' alternates, a pattern without '/' matches a
+# name at any depth, a trailing '/' matches everything below, a leading '/' anchors at the repo root.
+# DENY WINS OVER ALLOW. A path that matches no [[allow]] entry is blocked.
+#
+# This file is safe to commit to the public repository: it holds only generic patterns. The maintainers' private
+# lists (personal names, device serials, unit IDs, third-party names, codec digests, fingerprints of private
+# material) are loaded at run time from files outside the repository (see README.md in release-gate/).
+
+name = "openxl330"
+description = "Python library, CLI, installer and firmware sources for openxl330 (public, MIT)"
+
+[policy]
+# 1 MiB default per file: source, docs and test data are far below it; anything larger needs its own [[size]] rule.
+max_file_bytes = 1048576
+
+# ------------------------------------------------------------------------------------------------------- ALLOWLIST
+[[allow]]
+patterns = ["/.gitattributes", "/.gitignore"]
+why = "repository hygiene: binary attributes for firmware images and the ignore list for local folders"
+
+[[allow]]
+patterns = ["/.github/workflows/ci.yml", "/.github/workflows/publish.yml", "/.github/workflows/release-gate.yml"]
+why = "CI (tests on 3 OS x 5 Pythons + build smoke test), PyPI trusted publishing, and this gate's CI job"
+
+[[allow]]
+patterns = ["/.github/ISSUE_TEMPLATE/*.yml"]
+why = "issue forms: bug report and hardware report (install receipts are shared through issues, not the repo)"
+
+[[allow]]
+patterns = ["/README.md", "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md", "/LICENSE", "/THIRD_PARTY_NOTICES.md"]
+why = "project front matter; LICENSE and THIRD_PARTY_NOTICES are required by the MIT and Apache-2.0 terms"
+
+[[allow]]
+patterns = ["/pyproject.toml"]
+why = "package build metadata (hatchling): defines exactly what goes into the wheel and the sdist"
+
+[[allow]]
+patterns = ["/src/openxl330/**/*.py"]
+why = "the Python package itself"
+
+[[allow]]
+patterns = ["/src/openxl330/images/*/firmware.bin", "/src/openxl330/images/*/firmware.enc",
+            "/src/openxl330/images/*/manifest.json"]
+why = "bundled project firmware: the program, its pre-encoded upload and the manifest that pins both by SHA-256 (verified by the firmware.manifest check; the codec itself never ships)"
+
+[[allow]]
+patterns = ["/tests/*.py", "/tests/golden/protocol_vectors.json"]
+why = "test suite and its Protocol 2.0 framing vectors (no codec vectors: those were removed before 0.1.0)"
+
+[[allow]]
+patterns = ["/docs/*.md", "/docs/generate_registers.py"]
+why = "user documentation and the generator that keeps docs/registers.md in sync (checked by tests/test_docs.py)"
+
+[[allow]]
+patterns = ["/examples/*.py"]
+why = "runnable examples referenced from the README and docs"
+
+[[allow]]
+patterns = ["/assets/banner.png", "/assets/*.png", "/assets/arm/*.{jpg,gif}",
+            "/assets/features/*.png", "/assets/perf/*.png", "/assets/brand/*.{png,svg}"]
+why = "README/PyPI artwork, the brand kit (listed in the README) and result plots; each must be referenced (reference.unused) and metadata-free (image.metadata)"
+
+[[allow]]
+patterns = ["/firmware/README.md", "/firmware/SOURCES.md", "/firmware/LICENSE", "/firmware/NOTICE",
+            "/firmware/THIRD_PARTY_NOTICES.md", "/firmware/LICENSES/*.txt", "/firmware/docs/*.md"]
+why = "firmware documentation and licences (BAM is Apache-2.0: its NOTICE and licence text must ship)"
+
+[[allow]]
+patterns = ["/firmware/build.sh", "/firmware/test_native.sh", "/firmware/firmware/*.{c,h,ld}",
+            "/firmware/research/calibration/*.{c,h}"]
+why = "the exact firmware sources of the bundled images (their tree hash is checked against every manifest)"
+
+[[allow]]
+patterns = ["/firmware/tests/*.{c,py,sh,txt}", "/firmware/tests/golden_qemu/*.{c,ld,sh}",
+            "/firmware/tests/fixtures/make_synthetic_calibration.py",
+            "/firmware/tests/fixtures/synthetic-calibration.bin"]
+why = "native firmware tests; the only calibration fixture allowed is the synthetic one and its generator"
+
+[[allow]]
+patterns = ["/tools/release_gate.py", "/tools/release-gate.toml", "/tools/pre-push"]
+why = "this gate, vendored so CI and the pre-push hook can run it (generic patterns only; private lists come from secrets)"
+
+# -------------------------------------------------------------------------------------------------------- DENYLIST
+# Deny wins over allow: these are blocked even if a later allow pattern is widened by mistake.
+[[deny]]
+patterns = ["_private/", "private/", "**/records/", "**/_runs/", "reader-backups/", "**/backups/"]
+why = "private material: owner bundles, per-device records, backups (never public)"
+
+[[deny]]
+patterns = [".superpowers/", ".claude/", ".codex/", ".cursor/", "docs/superpowers/", "sdd/", "dev/",
+            "AGENTS.md", "CLAUDE.md", "GEMINI.md", "PLAN*.md", "RESUME*.md", "*HANDOFF*", "*HAND-OVER*", "LEDGER*",
+            "RULINGS*", "*REVIEW*.md", "*FINDINGS*", "progress.md", "*-brief.md", "*-report.md", "*-REPORT.md",
+            "CURRENT_BENCH.md", "START_HERE.md", "RELEASE_AUDIT.md", "RELEASE_CHECKLIST.md", "PUBLIC_REPO_PLAN.md",
+            "RELEASE_NOTES_*.md", "*.diff", "*.patch"]
+why = "agent/maintainer process files: plans, resume and hand-over notes, ledgers, rulings, review reports, task briefs, release checklists and notes (kept beside the repo, not in it)"
+
+[[deny]]
+patterns = ["dist/", "build/", "firmware/build/", ".venv/", "venv/", "__pycache__/", "*.pyc", "*.pyo", "*.egg-info/",
+            ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", ".tox/", ".nox/", "node_modules/", ".coverage",
+            "htmlcov/", "*.o", "*.a", "*.so", "*.dylib", "*.dll", "*.exe", "*.su", "*.map", "*.axf", "*.elf",
+            "*.lst"]
+why = "build outputs, virtual environments, caches and native objects (regenerated, may hold home paths)"
+
+[[deny]]
+patterns = [".DS_Store", "Thumbs.db", "desktop.ini", "*~", "*.swp", "*.swo", "*.bak", "*.orig", "*.rej", "*.tmp",
+            ".idea/", ".vscode/", "*.code-workspace", "*-v1.*", "*-old.*", "*.draft.*", "*draft*"]
+why = "editor and OS junk, backups and superseded drafts"
+
+[[deny]]
+patterns = [".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.keystore", "id_rsa*", "id_ed25519*", "id_ecdsa*",
+            ".netrc", ".pypirc", "credentials*", "secrets*", "*.secret", "*token*.txt", "codec-digests*"]
+why = "secrets and credential files (the codec digest list is a secret too)"
+
+[[deny]]
+patterns = ["*.ecp", "*.hex", "*.ihex", "*.srec", "*.s19", "*.dfu", "*.uf2", "*.img",
+            "loader*.bin", "*loader*.bin", "nvm*.bin", "*eeprom*.bin", "*flash*.bin", "*backup*.bin", "*dump*.bin",
+            "*calibration*.bin", "*stock*.{bin,enc,ecp,hex,json}"]
+except = ["/firmware/tests/fixtures/synthetic-calibration.bin"]
+why = "ROBOTIS and other vendors' firmware images (other vendors' extensions come from the private term list), loader bytes, NVM/EEPROM/flash dumps and real calibration (only the synthetic fixture may ship)"
+
+[[deny]]
+patterns = ["ecp.py", "ecp_*.py", "*_ecp.py", "*codec*.py", "codec_vectors*", "*readout*"]
+why = "an encoder for the upload transform (ECP), its vectors and readout helpers (CONTRIBUTING: none ship; tests/test_protocol.py checks the module is gone)"
+
+[[deny]]
+patterns = ["wire*.jsonl", "*.jsonl", "receipt*.json", "history.jsonl", "uninstall-record*.json", "*.log",
+            "*census*.json", "id*-stock-ct.json"]
+why = "bench and install records: wire logs, receipts, census and control-table dumps (unit fingerprints, serials, loader/NVM readbacks)"
+
+[[deny]]
+patterns = ["*.urdf", "*.xacro", "*.stl", "*.dae", "*.obj", "*.3mf", "*.step", "*.stp", "meshes/", "*.mjb"]
+why = "robot models and meshes: the arm URDF/meshes are third-party and stay private (examples load models from the user's own path)"
+
+[[deny]]
+patterns = ["*.zip", "*.tar", "*.tar.gz", "*.tgz", "*.7z", "*.rar", "*.whl", "*.mp4", "*.mov", "*.mkv", "*.pdf",
+            "*.ico.bak", "*.cmd", "*.bat", "*.ps1"]
+why = "archives, videos, PDFs and Windows launchers: none belong in the source tree (the comparison video is a release asset)"
+
+# ---------------------------------------------------------------------------------------------------------- SIZES
+[[size]]
+patterns = ["/assets/arm/teaser.gif"]
+max_bytes = 4500000
+why = "README hero animation of the six-servo arm (4.2 MB today); anything bigger goes to a release asset"
+
+# ------------------------------------------------------------------------------------------------- BINARY KINDS
+[[binary]]
+patterns = ["/assets/**"]
+kinds = ["png", "jpeg", "gif"]
+why = "artwork and plots"
+
+[[binary]]
+patterns = ["/src/openxl330/images/*/firmware.bin"]
+kinds = ["cortex-m-image", "data"]
+why = "project program images (also pinned by manifest SHA-256)"
+
+[[binary]]
+patterns = ["/src/openxl330/images/*/firmware.enc"]
+kinds = ["data"]
+why = "pre-encoded uploads of the project program images (pinned by manifest SHA-256)"
+
+[[binary]]
+patterns = ["/firmware/tests/fixtures/synthetic-calibration.bin"]
+kinds = ["data"]
+why = "synthetic calibration fixture generated by make_synthetic_calibration.py"
+
+[[required]]
+paths = ["/LICENSE", "/README.md", "/SECURITY.md", "/THIRD_PARTY_NOTICES.md", "/firmware/LICENSE",
+         "/firmware/NOTICE", "/firmware/LICENSES/Apache-2.0.txt"]
+why = "licence and notice obligations (MIT, Apache-2.0 for BAM) and the security contact"
+
+# ------------------------------------------------------------------------------------------------ FIRMWARE IMAGES
+[images]
+manifests = ["/src/openxl330/images/*/manifest.json"]
+marker = "FW231-PD-BUS"
+
+# Firmware-like files that are not release images but are pinned on purpose.
+[[images.pinned]]
+patterns = ["/firmware/tests/fixtures/synthetic-calibration.bin"]
+sha256 = "878394c5e9a290b1406cf4bd6b9120ca313b8b35a62d3bdbc7aad3768f32bd36"
+why = "synthetic calibration fixture; make_synthetic_calibration.py regenerates it byte-identically (checked 2026-12-02)"
+
+# Image metadata that names only the generating library is harmless; everything else must be stripped.
+[[images.metadata_allow]]
+patterns = ["/assets/perf/*.png"]
+label = "PNG tEXt chunk 'Software'"
+value = "Matplotlib version[0-9.]+, https://matplotlib\\.org/"
+why = "matplotlib's generator stamp in the result plots: names the plotting library and its URL, nothing else"
+
+[images.source_tree]
+# SOURCES.md: SHA-256 over the sorted "path\0sha256" of these files, relative to firmware/.
+root = "firmware"
+patterns = ["/firmware/*.c", "/firmware/*.h", "/research/calibration/*.c", "/research/calibration/*.h", "/build.sh",
+            "/firmware/controller.ld", "/tests/check_image.py"]
+
+# ----------------------------------------------------------------------------------------------------- REFERENCES
+[references]
+targets = ["/assets/**", "/docs/*.md", "/docs/*.py", "/examples/*.py", "/firmware/docs/*.md",
+           "/firmware/tests/fixtures/*", "/tests/golden/*"]
+sources = ["*.md", "*.py", "*.toml", "*.yml", "*.yaml", "*.sh", "*.c", "*.h", "*.txt", "*.json", ".gitattributes"]
+
+[[references.exempt]]
+patterns = ["/docs/generate_registers.py"]
+why = "run by tests/test_docs.py through its path; referenced by docs/registers.md's header"
+
+# --------------------------------------------------------------------------------------------- READOUT HELPERS
+[readout]
+python = ["/src/**/*.py", "/examples/*.py", "/docs/*.py", "/tests/*.py"]
+crc_home = ["/src/openxl330/_protocol/framing.py"]
+wording = ["/src/**/*.py"]
+exempt = ["/tests/conftest.py", "/tests/test_protocol.py", "/tools/release_gate.py"]
+
+# ----------------------------------------------------------------------------------------------- AGENT WORDING
+[[internal.exempt]]
+patterns = ["/tools/release_gate.py", "/tools/release-gate.toml"]
+why = "the gate's own pattern definitions"
+
+# ----------------------------------------------------------------------------------------------------- PERSONAL
+[personal]
+# The GitHub handle in URLs and the noreply author identity are public by design.
+allowed_spans = ["90223683\\+Jdowdy05@users\\.noreply\\.github\\.com", "(?i)github\\.com/Jdowdy05\\b",
+                 "(?i)githubusercontent\\.com/Jdowdy05\\b", "Jdowdy05"]
+allowed_emails = []
+
+[secrets]
+entropy_threshold = 4.3
+
+[[secrets.entropy_exempt]]
+patterns = ["/src/openxl330/images/*/manifest.json", "/tests/golden/protocol_vectors.json", "/tools/release-gate.toml"]
+why = "pinned SHA-256 digests, protocol test vectors (hex data, not credentials) and this config's own identity regexes"
+
+[codec]
+[[codec.wording_exempt]]
+patterns = ["/tools/release_gate.py"]
+why = "the gate's own detector wording"
+
+# ------------------------------------------------------------------------------------------------------- HISTORY
+[history]
+base = "origin/main"
+identities = ["openxl330 maintainers <90223683+Jdowdy05@users.noreply.github.com>"]
+# Every public commit since 0.1.0 carries this trailer; it names no person.
+trailer_identities = ["Claude [A-Za-z0-9 .]+ <noreply@anthropic\\.com>"]
+# Commit timestamps carry the author's UTC offset. Public commits up to 0.2.1 carry -0500; release commits from 0.3.0
+# on are made with TZ=UTC, and the gate requires +0000.
+require_utc = true
+# Remotes the pre-push hook does not scan. Left empty here: naming the private archive in a public file would reveal
+# it; set RELEASE_GATE_PRIVATE_REMOTES (a regex) in the environment of a clone that pushes to it instead.
+private_remotes = []
+
+# ---------------------------------------------------------------------------------------------- DISTRIBUTIONS
+[dist]
+wheel_allow = ["/openxl330/**/*.py", "/openxl330/images/*/firmware.bin", "/openxl330/images/*/firmware.enc",
+               "/openxl330/images/*/manifest.json", "/openxl330-*.dist-info/{METADATA,WHEEL,RECORD,entry_points.txt}",
+               "/openxl330-*.dist-info/licenses/LICENSE"]
+# hatchling always adds .gitignore to the sdist; everything else is pyproject.toml's include list
+sdist_allow = ["/PKG-INFO", "/.gitignore", "/pyproject.toml", "/README.md", "/LICENSE", "/CHANGELOG.md", "/CONTRIBUTING.md",
+               "/SECURITY.md", "/THIRD_PARTY_NOTICES.md", "/.gitattributes", "/.github/workflows/ci.yml",
+               "/assets/banner.png", "/docs/*.md", "/docs/*.py", "/examples/*.py", "/src/openxl330/**/*.py",
+               "/src/openxl330/images/*/firmware.bin", "/src/openxl330/images/*/firmware.enc",
+               "/src/openxl330/images/*/manifest.json", "/tests/*.py", "/tests/golden/protocol_vectors.json"]
+# wheel member prefix -> git tree prefix; '*.dist-info/licenses/<file>' maps to the tree root automatically
+wheel_tree_map = [["openxl330/", "src/openxl330/"]]
+generated = ["/PKG-INFO", "/*.dist-info/{METADATA,WHEEL,RECORD,entry_points.txt}"]
+
+
+# ------------------------------------------------------------------------------------------ UNRELEASED WORK (OWNER)
+# Owner ruling, 2026-12-02: an unreleased sibling firmware project stays out of this repository for now. Its names,
+# identifiers, protocol words and the fingerprints of its sources, images and notes are private inputs (private term
+# category "unreleased-*" and the fingerprint file), so this public file does not name it. Every mention fails in
+# every file, path, commit and distribution, except the two pre-existing lines the owner kept ("Leave them"). Those
+# are waived by the SHA-256 of the exact line: any edit to either line, or the same text anywhere else, fails again.
+
+[[waiver]]
+detector = "private.term"
+patterns = ["/src/openxl330/bus.py"]
+line_sha256 = "a4b0815e646c78c71f00f3afafecf1c8e6e0fe8ae4511d2508a9f2771a1f263a"
+why = "owner 2026-12-02 ('Leave them'): MODEL_NAMES entry, the name a scan prints for another family's stock servo on a mixed bus; public since 0.1.0"
+
+[[waiver]]
+detector = "private.term"
+patterns = ["/tests/test_compat.py"]
+line_sha256 = "baf0067cb89cd920e9184ce9080d299351190ea4bfb9b1e66af0dc7fe28526c4"
+why = "owner 2026-12-02 ('Leave them'): the wrong-model example in test_patch_bus_refuses_non_xl330_models; public since 0.2.0"

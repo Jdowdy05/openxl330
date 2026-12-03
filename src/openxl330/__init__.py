@@ -10,18 +10,20 @@
 """
 from __future__ import annotations
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
-from .bus import Bus, ServoInfo
+from .bus import SCAN_BAUDS, Bus, ServoInfo
 from .calibration import Calibration
 from .errors import (AdapterEchoes, AdapterError, AdapterWarning, BusUncertain, CalibrationError, Error, Faulted,
                      InstallError, InvalidArgument, NoReply, NoServosFound, NotEnabled, NotSupported, PortBusy, Refused,
                      Rejected, UnsupportedServo, UntestedServo)
 from .group import Group
-from .servo import Servo, State, Status
+from .registers import BAUD_RATES
+from .servo import Compensation, DAQBatch, PDConfig, Protections, Servo, State, Status
 
 __all__ = [
     "__version__", "Bus", "Servo", "Group", "State", "Status", "ServoInfo", "Calibration",
+    "Compensation", "DAQBatch", "PDConfig", "Protections", "BAUD_RATES", "SCAN_BAUDS",
     "Error", "InvalidArgument", "Refused", "BusUncertain", "NoReply", "Rejected", "NotSupported", "NotEnabled",
     "Faulted", "InstallError", "UntestedServo", "UnsupportedServo", "NoServosFound", "CalibrationError",
     "AdapterError", "PortBusy", "AdapterEchoes", "AdapterWarning",

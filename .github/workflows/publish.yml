@@ -28,6 +28,21 @@ jobs:
         run: python -m build --no-isolation
       - name: Check distributions
         run: python -m twine check --strict dist/*
+      - name: Release gate on the tree and the built distributions
+        shell: bash
+        env:
+          CODEC_DIGESTS: ${{ secrets.OPENXL330_CODEC_DIGESTS }}
+          GATE_TERMS: ${{ secrets.RELEASE_GATE_TERMS }}
+          GATE_FINGERPRINTS: ${{ secrets.RELEASE_GATE_FINGERPRINTS }}
+        run: |
+          umask 077
+          d="$RUNNER_TEMP/release-gate"; mkdir -p "$d"
+          printf '%s\n' "$CODEC_DIGESTS" > "$d/codec-digests.txt"
+          printf '%s\n' "$GATE_TERMS" > "$d/terms.tsv"
+          printf '%s\n' "$GATE_FINGERPRINTS" > "$d/fingerprints.txt"
+          dists=(); for f in dist/*; do dists+=(--dist "$f"); done
+          python tools/release_gate.py scan --config tools/release-gate.toml --repo . --ref HEAD --base HEAD \
+            "${dists[@]}" --private-dir "$d" --require-private --report "$RUNNER_TEMP/release-gate.md"
       - name: Scan the sources and distributions for codec material (needs the maintainers' digest secret)
         shell: bash
         env:

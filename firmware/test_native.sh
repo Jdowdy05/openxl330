@@ -17,8 +17,9 @@ clang $flags -Ifirmware tests/test_deadline.c firmware/deadline.c -o build/nativ
 clang $flags -Ifirmware tests/test_reference.c firmware/general_reference.c -o build/native/reference;build/native/reference
 clang $flags -Ifirmware tests/test_observability.c firmware/observability.c -o build/native/observability;build/native/observability
 for module in bridge sensing; do clang $flags -Ifirmware tests/test_$module.c firmware/$module.c -o build/native/$module;build/native/$module;done
-for variant in time uart; do case $variant in time) macro=PLATFORM_TIME_TEST;;*) macro=PLATFORM_UART_TEST;;esac;clang $flags -D$macro -Ifirmware tests/test_platform_$variant.c firmware/platform.c firmware/observability.c -o build/native/platform-$variant;build/native/platform-$variant;done
-clang $flags -DPLATFORM_UART_TEST -DPLATFORM_DEBUG_MARKS=1 -Ifirmware tests/test_dma_contract.c firmware/platform.c firmware/observability.c -o build/native/dma;build/native/dma
+for variant in time uart; do case $variant in time) macro=PLATFORM_TIME_TEST;;*) macro=PLATFORM_UART_TEST;;esac;clang $flags -D$macro -Ifirmware tests/test_platform_$variant.c firmware/platform.c firmware/observability.c firmware/bus.c firmware/protocol.c -o build/native/platform-$variant;build/native/platform-$variant;done
+"$PYTHON" -B tests/check_uart_rate_mutations.py   # fast18: UART rate table + scaled transmit limits
+clang $flags -DPLATFORM_UART_TEST -DPLATFORM_DEBUG_MARKS=1 -Ifirmware tests/test_dma_contract.c firmware/platform.c firmware/observability.c firmware/bus.c firmware/protocol.c -o build/native/dma;build/native/dma
 for t in protocol_scratch protocol_id2 unstuff; do clang $flags -Ifirmware tests/test_$t.c firmware/protocol.c -o build/native/$t;build/native/$t;done
 sh tests/run_protocol.sh
 clang $flags -Ifirmware tests/test_fractional_velocity.c firmware/torque.c -o build/native/fractional;build/native/fractional
@@ -34,6 +35,7 @@ clang $flags -Ifirmware tests/test_motion.c firmware/motion.c -lm -o build/nativ
 # fast17: ID log (set ID over the bus) against a simulated page; sensor reacquire (both gears); voltage decision (848/1152).
 clang $flags -DAPP_ALLOW_MOTOR=1 -DAPP_DEFAULT_COMP=1 -DAPP_BAM=0 -Ifirmware -Iresearch/calibration tests/test_voltage.c tests/hw_stub.c firmware/app.c firmware/joint_control.c firmware/est32.c firmware/bam_native.c firmware/deadline.c firmware/general_reference.c firmware/torque.c firmware/observability.c firmware/motion.c research/calibration/xl330_calibration.c research/calibration/nv_read.c -o build/native/voltage;build/native/voltage
 clang $flags -Ifirmware tests/test_idlog.c firmware/idlog.c firmware/protocol.c -o build/native/idlog;build/native/idlog
+"$PYTHON" -B tests/check_idlog_mutations.py   # fast18: typed settings log
 for gear in 288 77; do clang $flags -DAPP_ALLOW_MOTOR=1 -DAPP_DEFAULT_COMP=1 -DAPP_GEAR=$gear -DAPP_BAM=0 -Ifirmware -Iresearch/calibration tests/test_reacquire.c tests/hw_stub.c firmware/app.c firmware/joint_control.c firmware/est32.c firmware/bam_native.c firmware/deadline.c firmware/general_reference.c firmware/torque.c firmware/observability.c firmware/motion.c research/calibration/xl330_calibration.c research/calibration/nv_read.c -o build/native/reacquire-$gear;build/native/reacquire-$gear;done
 # v1.1 Stage 3: XL330-M077 BETA build (GEAR=77): scaled motion constants vs the double model; app identity/tables/gate.
 clang $flags -Wno-unused-function -DAPP_GEAR=77 -Ifirmware tests/test_motion.c firmware/motion.c -lm -o build/native/motion-m077;build/native/motion-m077
@@ -48,10 +50,12 @@ clang $flags -Ifirmware tests/test_bus.c firmware/bus.c firmware/protocol.c -o b
 clang -std=c11 -O2 -g -Wall -Wextra -Werror -Wno-misleading-indentation -fsanitize=undefined -fno-sanitize-recover=undefined -Ifirmware tests/test_fsr_loop.c firmware/bus.c firmware/protocol.c -o build/native/fsr_loop;build/native/fsr_loop
 for pattern in 'if(APP_FAST_START&&watch_sent)continue;' 'hdr=(hdr<<8)|byte;if(hdr==0xfffffd00u&&!skip_left&&have!=3u)hdr_missed++;' \
   'if(!platform_uart_tx_idle())last_byte_us=now;' 'bus_reply_sent(&reply,t0);pending_size=0;have=total=0;last_byte_us=hw_micros();' \
-  'uint8_t gate=bus_lease_gate(&lease,a,arm,app.enabled);' 'request_loader();app_fault(&app,APP_FAULT_TIMEOUT);platform_hang_reset(PLATFORM_RESET_STALL);}' 'platform_boot_capture();' 'platform_irq_enable();platform_watchdog_start();'; do
+  'uint8_t gate=bus_lease_gate(&lease,a,arm,app.enabled);' 'request_loader();app_fault(&app,APP_FAULT_TIMEOUT);platform_hang_reset(PLATFORM_RESET_STALL);}' 'platform_boot_capture();' 'platform_irq_enable();platform_watchdog_start();' \
+  'platform_uart_set_rto(bus_rto_bits(reply.gap_us,baud.current));'; do
   grep -qF "$pattern" firmware/main.c || { echo "main.c lacks a fast9/fast10 line the models and units verify: $pattern" >&2; exit 1; }
-done   # fast9 guard + counters, fast10 review F-4 (both send paths), F-2 (lease gate), F-6 (stall -> loader from the tick)
+done   # fast9 guard + counters, fast10 review F-4 (both send paths), F-2 (lease gate), F-6 (stall -> loader from the tick); fast18 RTO bits
 sh tests/run_fw231_main_native.sh
+"$PYTHON" -B tests/check_main_baud_mutations.py   # fast18: 1148, start-up precedence, rescue filter, 9600 stall/gap
 # Dynamixel SDK (official ROBOTIS Python SDK) against the firmware's protocol.c over a pty.
 if "$PYTHON" -c 'import dynamixel_sdk' 2>/dev/null; then "$PYTHON" -B tests/test_sdk_compat.py; else echo "Dynamixel SDK compatibility SKIPPED (pip install dynamixel-sdk)"; fi
 # Host tool tests against the simulated bus (only where the host tools are present).

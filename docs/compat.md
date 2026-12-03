@@ -138,4 +138,7 @@ Each of these raises `openxl330.NotSupported` (never a silent no-op):
 - The Goal_Current torque constant, and current-mode behaviour on a loaded joint.
 - LeRobot calibration and teleoperation on a real arm (Koch or SO-ARM style), including the gripper in uncapped mode 5.
 - Reachy Mini on its 6.8-7.6 V supply (warning, no trip, regenerative peaks under 8.0 V), the XC330 raw path on a shared bus, and that the stock `Homing_Offset` and `Drive_Mode` read from each servo's EEPROM view give the positions the robot was calibrated with.
-- The Kd floor on compensated images (stiffness and settling with mapped stock P gains).
+
+## Checked on hardware
+
+- **The Kd floor on compensated images** (release 17, six-servo XL330-M288 arm, 2026-12-01). Mapped stock P 400 and P 800 (Kp 0.58 and 1.16 N·m/rad) with Kd floored at 0.10 N·m·s/rad held and stepped ±10° with no ringing, buzz or limit cycle on the base, elbow and wrist. They are softer than the native gains, as stock gains are: elbow sag at hold 3.6° and 2.0° against 0.75° for the native Kp 3.5, and 10° steps on the unloaded base rose in 370–450 ms and 160 ms against 48–80 ms.

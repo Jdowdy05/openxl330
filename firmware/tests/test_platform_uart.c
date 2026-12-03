@@ -40,6 +40,7 @@
 struct entry { uintptr_t address; uint32_t value; };
 static struct entry map[96]; static unsigned map_used;
 static uint64_t now_us, shift_end, first_wire, final_stop, peer_due, rx_restore_us;
+static unsigned model_byte_us = 10u;   /* fast18: wire time of one byte in the model (10 us = 1 Mbaud) */
 static uint32_t irq_mask, disabled;
 static bool inside_irq, shift_busy, pause_foreground, peer_pending, peer_received, peer_lost, freeze_tx;
 static uint8_t shift_byte, wire[640], tx_fifo[8], rx_fifo[8];
@@ -123,7 +124,7 @@ static void step(void) {
         if(wire_n>=sizeof wire)abort();
         if(wire_n==0)first_wire=now_us;
         wire[wire_n++]=shift_byte;
-        if(tx_count) {shift_byte=tx_fifo[tx_head];tx_head=(tx_head+1u)%8u;--tx_count;shift_end=now_us+10;}
+        if(tx_count) {shift_byte=tx_fifo[tx_head];tx_head=(tx_head+1u)%8u;--tx_count;shift_end=now_us+model_byte_us;}
         else shift_busy=false;
         tx_status();
         if(wire_n==expected_n){final_stop=now_us;peer_due=now_us+100;peer_pending=true;if(error_at_tc){error_at_tc=false;set(U+0x1c,reg(U+0x1c)|2u|IDLE);receive_byte(0xceu);}}
@@ -141,7 +142,7 @@ static void step(void) {
     }
     if((reg(U+8u)&(1u<<7)) && (reg(DMA+8u)&1u) && tx_count<fifo_capacity() && dma_test_at<dma_test_size){
         uint8_t value=dma_test_source[dma_test_at++];
-        if(shift_busy){tx_fifo[(tx_head+tx_count)%8u]=value;tx_count++;}else{shift_byte=value;shift_busy=true;shift_end=now_us+10;}
+        if(shift_busy){tx_fifo[(tx_head+tx_count)%8u]=value;tx_count++;}else{shift_byte=value;shift_busy=true;shift_end=now_us+model_byte_us;}
         if(tx_count>max_tx_fill)max_tx_fill=tx_count;set(DMA+12u,dma_test_size-dma_test_at);tx_status();
         if(inject_error_on_full && tx_count==8u){inject_error_on_full=false;set(U+0x1c,reg(U+0x1c)|inject_error_flags);}
         if(dma_te_inject && dma_test_at==3u){dma_te_inject=false;set(DMA,reg(DMA)|8u);}
@@ -277,7 +278,7 @@ void hw_write32(uintptr_t a,uint32_t v) {
         if(shift_busy) {
             if(tx_count>=fifo_capacity())abort();
             tx_fifo[(tx_head+tx_count)%8u]=(uint8_t)v;++tx_count;
-        } else {shift_byte=(uint8_t)v;shift_busy=true;shift_end=now_us+10;}
+        } else {shift_byte=(uint8_t)v;shift_busy=true;shift_end=now_us+model_byte_us;}
         tx_status();
         if(tx_count>max_tx_fill)max_tx_fill=tx_count;
         if(inject_error_on_full && tx_count==8u) {inject_error_on_full=false;set(U+0x1c,reg(U+0x1c)|inject_error_flags);}
@@ -302,7 +303,7 @@ void bridge_early_off(void) {}
 static void reset_fixture(void) {
     rx_dma_mem=NULL;rx_dma_len=rx_dma_moves=rx_dma_te_after=rx_cndtr_inject=0;rx_dma_stall=rx_ccr_reject=false;
     memset(rx_errors,0,sizeof rx_errors);idle_eligible=rx_threshold_reject=error_at_tc=false;rx_last=0;rx_rdr_reads=rx_flushes=idle_acks=rx_entries=rx_entry_rdr=max_entry_rdr=0;data_disable_order_error=error_enable_lost=rx_cfg_enabled=check_rx_contract=false;rx_hook=rx_hook_hits=rx_hook_left=rx_refill=inject_reenable=rx_hook_batch=0;rx_hook_value=rx_hook_error=rx_refill_value=reenable_error=0;rx_hook_returned=rx_hook_complete_idle=false;
-    memset(map,0,sizeof map);map_used=0;now_us=0;shift_end=first_wire=final_stop=peer_due=rx_restore_us=0;
+    memset(map,0,sizeof map);map_used=0;now_us=0;model_byte_us=10u;shift_end=first_wire=final_stop=peer_due=rx_restore_us=0;
     dma_test_source=NULL;dma_test_size=dma_test_at=dma_irq_entries=0;dma_te_inject=dma_stuck=dma_at_lock=inside_dma=dma_before_wire=dma_te_on_disable=dma_bad_config=dma_te_at_tc=dma_raw_error_locked=dma_raw_error_on_clear=dma_raw_at_prearm=dma_raw_on_arm_read=dma_te_raw_after_flag=dma_raw_after_sample=false;irq_mask=1;disabled=0;inside_irq=shift_busy=pause_foreground=peer_pending=peer_received=peer_lost=freeze_tx=false;
     gate=premature_rx=tx_irq_observed=tc_irq_observed=abort_before_arm=false;
     bad_clock_order=pll_stall=vos_stall=regulator_stall=flash_reject=switch_stall=false;pll_polls=0;expect_loader=backup_reserved_write=retained_write_violation=false;retained_write_order=0;burst_due=0;burst_remaining=0;burst_value=0x40u;tx_head=tx_count=rx_fifo_head=rx_count=tx_flushes=pre_save_delay=0;tx_irq_entries=txe_irq_entries=tc_irq_entries=irq_tdr_writes=last_tx_batch=max_tx_fill=0;inject_error_flags=4u;inject_error_on_full=fifo_reject=fifo_enable_violation=threshold_reject=threshold_enable_violation=false;watch_irq_cleanup=inherited_irq_violation=false;last_read_address=0;wire_n=expected_n=0;
@@ -651,6 +652,32 @@ static bool test_fifo_readback_failure_never_enables_uart(void) {
     uint8_t b[56];platform_debug_read(b);CHECK(word(b)==0x10du && word(b+4)==0u);
     return true;
 }
+/* fast18 (v1.1 Stage 6): every stock rate programs its kernel clock, divider and oversampling; anything else is refused
+ * and leaves the UART as it was. */
+static bool test_set_baud_programs_every_stock_rate(void) {
+    CHECK(setup());
+    static const struct { uint32_t bps, clksel, brr, over8; } want[7] = {
+        {9600u, 1u, 6667u, 0u}, {57600u, 1u, 1111u, 0u}, {115200u, 1u, 556u, 0u}, {1000000u, 2u, 16u, 0u},
+        {2000000u, 1u, 32u, 0u}, {3000000u, 1u, 0x25u, 1u << 15}, {4000000u, 1u, 16u, 0u}};
+    for (unsigned i = 0; i < 7u; i++) {
+        CHECK(platform_uart_set_baud(want[i].bps));
+        CHECK((reg(R+0x54)&3u)==want[i].clksel && reg(U+12)==want[i].brr && (reg(U)&(1u<<15))==want[i].over8 && (reg(U)&1u));
+    }
+    CHECK(!platform_uart_set_baud(1234567u) && !platform_uart_set_baud(19200u) && reg(U+12)==16u && (reg(R+0x54)&3u)==1u);
+    puts("set baud: 9600/57600/115200 (SYSCLK), 1M (HSI16, BRR 16), 2M, 3M (OVER8), 4M dividers; other rates refused PASS");
+    return true;
+}
+/* fast18: at 9600 the largest reply (640 B) is ~667 ms on the wire, past the fixed 200 ms TX limit: the limit scales with
+ * the reply's wire time, so it completes; a stuck TX at 1M still gives up (test_timeout_aborts_and_releases_bus). */
+static bool test_slow_rate_long_reply_completes(void) {
+    CHECK(setup());CHECK(platform_uart_set_baud(9600u));model_byte_us=1042u;
+    uint8_t data[640];for(unsigned i=0;i<sizeof data;++i)data[i]=(uint8_t)(i*7u);
+    expected_n=sizeof data;uint64_t t0=now_us;
+    CHECK(platform_uart_transmit(data,sizeof data));CHECK(wire_n==640u && memcmp(data,wire,640u)==0);
+    CHECK(now_us-t0>=640u*1042u && !(platform_uart_faults()&4u));
+    puts("9600 baud: a 640-byte reply (~667 ms) completes; the TX limit scales with the wire time PASS");
+    return true;
+}
 static bool test_full_reply_capacity_transmits640bytes_and_rejects641(void) {
     CHECK(setup());uint8_t data[640];for(unsigned i=0;i<sizeof data;++i)data[i]=(uint8_t)(i^0xa5u);
     expected_n=sizeof data;pause_foreground=true;
@@ -732,6 +759,8 @@ int main(int argc,char**argv) {
     if(!test_irq_timing_excludes_pre_disable_interrupt_delay())++failed;
     if(!test_fifo_readback_failure_never_enables_uart())++failed;
     if(!test_full_reply_capacity_transmits640bytes_and_rejects641())++failed;
+    if(!test_set_baud_programs_every_stock_rate())++failed;
+    if(!test_slow_rate_long_reply_completes())++failed;
     if(!test_half_empty_threshold_is_configured_with_uart_disabled())++failed;
     if(!test_partial_final_threshold_batch_waits_for_physical_tc())++failed;
     if(!test_threshold_readback_failure_never_enables_uart())++failed;
@@ -752,6 +781,6 @@ int main(int argc,char**argv) {
     if(!test_irq_start_refused_while_a_byte_arrives())++failed;
     if(!test_receiver_timeout_reaches_the_watcher_once())++failed;
     if(error_enable_lost||data_disable_order_error)++failed;
-    printf("platform UART:32 cases,%u failures (MMIO/IRQ/TC-edge model;640 bytes/%u TX threshold IRQs)\n",failed,large_reply_irqs);
+    printf("platform UART:34 cases,%u failures (MMIO/IRQ/TC-edge model;640 bytes/%u TX threshold IRQs)\n",failed,large_reply_irqs);
     return failed?1:0;
 }
