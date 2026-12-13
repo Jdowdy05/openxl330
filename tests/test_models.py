@@ -52,10 +52,10 @@ def test_m288_constants_match_registers():
 def test_m077_is_beta_and_ratio_scaled():
     m = models.M077
     assert (m.number, m.name, m.beta, m.gear_ratio) == (1190, 'XL330-M077', True, 77.5)
-    assert m.k_nm_per_v == pytest.approx(0.0504 * RATIO)
-    assert round(m.k_nm_per_v * 2 ** 24) == 227225               # the firmware's Q24 starting value
-    assert m.kp_comp == pytest.approx(3.5 * RATIO ** 2) and m.kd_comp == pytest.approx(0.10 * RATIO ** 2)
-    assert m.kp_plain == pytest.approx(1.71 * RATIO ** 2) and m.kd_plain == pytest.approx(0.043 * RATIO ** 2)
+    assert m.k_nm_per_v == pytest.approx(0.1008 * RATIO)
+    assert round(m.k_nm_per_v * 2 ** 23) == 227225               # the firmware's starting word (Q23)
+    assert m.kp_comp == pytest.approx(7.0 * RATIO ** 2) and m.kd_comp == pytest.approx(0.20 * RATIO ** 2)
+    assert m.kp_plain == pytest.approx(3.42 * RATIO ** 2) and m.kd_plain == pytest.approx(0.086 * RATIO ** 2)
     assert m.proven_stock == frozenset() and 'assum' in m.notes
 
 
@@ -96,7 +96,7 @@ def test_install_stock_m077_with_beta_refuses_an_m288_release(sim_bus, records):
     wire, port = sim_bus([s], LOADER_BAUD)
     with pytest.raises(UnsupportedServo) as e:
         install.from_stock(wire, allow_beta=True, release=RELEASE.name, records=records)
-    assert 'XL330-M077' in str(e.value) and RELEASE.name in str(e.value) and 'fw231-comp2-fast18-m077' in str(e.value)
+    assert 'XL330-M077' in str(e.value) and RELEASE.name in str(e.value) and 'fw231-comp2-fast19-m077' in str(e.value)
     assert tx_frames(port, 0xF9) == [] and s.mode == 'stock'
 
 
@@ -148,7 +148,7 @@ def test_configure_sends_the_model_k():
         bus = bus_of(sim)
         bus.servo(1).configure()
         (payload,) = config_payloads(bus.port)
-        assert struct.unpack_from('<I', payload, 12)[0] == round(k * 2 ** 24)
+        assert struct.unpack_from('<I', payload, 12)[0] == round(k * 2 ** 23)
 
 
 def test_group_configure_uses_each_model_k_and_default_gains():
@@ -156,7 +156,7 @@ def test_group_configure_uses_each_model_k_and_default_gains():
     bus = bus_of(m288, m077)
     applied = bus.group([1, 2]).configure()
     gains = {struct.unpack_from('<I', p, 12)[0] for p in config_payloads(bus.port)}
-    assert gains == {round(registers.K_NM_PER_V * 2 ** 24), round(models.M077.k_nm_per_v * 2 ** 24)}
+    assert gains == {round(registers.K_NM_PER_V * 2 ** 23), round(models.M077.k_nm_per_v * 2 ** 23)}
     m = models.M077                                  # the bundled program carries a non-zero power-up comp table
     assert applied[2]['comp'] and applied[2]['kp'] == pytest.approx(m.kp_comp) and applied[2]['kd'] == pytest.approx(m.kd_comp)
     assert applied[1]['kp'] == registers.KP_COMP and applied[1]['kd'] == registers.KD_COMP
@@ -172,7 +172,7 @@ def test_release_variant_codes_5_and_6_decode(word, variant):
 
 def test_each_variant_names_its_model_and_unknown_codes_name_none():
     assert models.for_variant('comp-m077') is models.M077 and models.for_variant('comp-m077-log') is models.M077
-    for v in ('pd', 'comp', 'demo', 'lab', 'comp-log'):
+    for v in ('pd', 'comp', 'reserved', 'lab', 'comp-log'):
         assert models.for_variant(v) is models.M288
     assert models.for_variant('code 7') is None
 

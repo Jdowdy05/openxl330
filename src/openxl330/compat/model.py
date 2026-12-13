@@ -10,10 +10,11 @@ from dataclasses import dataclass
 
 from .. import models as _models
 
-# Output torque per amp of motor current on the M288, measured on the bench (0.24-0.26 N*m/A;
-# the datasheet stall ratio 0.354 overstates it). Other models scale it by their K. Used only to turn stock
-# Goal_Current (mA) into a torque command. Needs hardware validation.
-M288_TORQUE_PER_AMP_NM = 0.25
+# Output torque per amp of motor current on the M288, measured on the bench (0.48-0.52 N*m/A in
+# the 0.4.0 torque units, twice the 0.3.x numbers; the datasheet stall ratio 0.354 sits below it, probably because
+# the sensed current is the driver's averaged supply current, about duty x motor current). Other models scale it by
+# their K. Used only to turn stock Goal_Current (mA) into a torque command. Needs hardware validation.
+M288_TORQUE_PER_AMP_NM = 0.50
 
 
 @dataclass(frozen=True)

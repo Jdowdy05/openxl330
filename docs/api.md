@@ -8,7 +8,7 @@
 | `Bus.simulated(n=3, calibration=None, latency=None)` | In-memory bus with IDs 1 through `n`. `latency="u2d2"` (about 16 ms per exchange, the macOS FTDI latency timer), `"buslinker"` (about 1.5 ms) or a number of seconds makes every exchange that gets a reply take that long in wall time, plus the wire time at the current baud. The default answers at once. `variant="logging"` runs the bundled logging image, with the DAQ ring. IDs listed in `stock=[...]` run ROBOTIS stock firmware instead (XL330-M288 V53 at 57,600 baud), for trying `install.from_stock` and `experimental.flash_all`. `bus.port.servo(id).inject(voltage=..., temperature=..., current=...)` simulates a supply voltage, a temperature or a motor current, and the firmware's protections then trip as on hardware (the current through the I²t filter: 1.5 A against the 1.0 A limit trips after about 1.2 s). |
 | `Bus.ports()` | Available serial device names. |
 | `bus.scan(all_bauds=False)` | A list of `ServoInfo` records. `all_bauds=True` also probes the other rates openxl330 runs at (2, 3 and 4 Mbaud, 57,600, 115,200 and 9,600 baud) and restores the host rate. A rate the adapter refuses is skipped with an `AdapterWarning`. |
-| `bus.servo_info(id)` | Identity, baud and supported features (`set_id` on release 17+; `seven_rates` on release 18+; `saved_baud` on the release 18+ performance images), including identity for unsupported firmware without decoding its telemetry. `beta` is `True` for a beta model; see [servo models](models.md). |
+| `bus.servo_info(id)` | Identity, baud and supported features (`set_id` on release 17+; `seven_rates` on release 18+; `saved_baud` on the release 18+ performance images; `driver_options` on release 19+), including identity for unsupported firmware without decoding its telemetry. `beta` is `True` for a beta model; see [servo models](models.md). |
 | `bus.servo(id)` / `bus.group(ids, off_on_exit=False)` | A supported servo or an ordered group of supported servos. |
 | `bus.set_baud(bps, ids=None, *, save=False)` | A fleet rate change report with `baud`, `previous`, `confirmed`, `missing`, `saved` and `unsaved`. All supported source servos hear the broadcast. `ids` selects the confirmations to report (and, with `save=True`, the servos that save the rate). See [baud rates and the start-up rate](#baud-rates-and-the-start-up-rate). |
 
@@ -47,12 +47,12 @@ A clean missing reply raises `NoReply`. For group reads, `.partial` and `.missin
 
 `servo.reboot()` verifies that the application returns and brings it back to the bus rate. Release 18 comes back at its start-up rate (saved, else its device block's, else 1 Mbaud) once its 200 ms window at 1 Mbaud closes, and is met there; older releases are met at 1 Mbaud. It checks first that the servo's ID is free at the rate where it comes back.
 
-Proportional gain is in N·m/rad and derivative gain in N·m·s/rad. Supported gain inputs are `0 <= kp <= 50` and `0 <= kd <= 2`. Supplying a value in range does not establish stability on a particular load.
+Proportional gain is in N·m/rad and derivative gain in N·m·s/rad. Supported gain inputs are `0 <= kp <= 100` and `0 <= kd <= 4`. Supplying a value in range does not establish stability on a particular load.
 
 The bundled image loads gear-train compensation at every boot, and `configure()` then reports `comp` as true. On top of the PD torque, it adds:
 
-- **gear friction:** a constant term plus one proportional to the transmitted torque, `c0 + c1·|τ|` (about 4 mN·m and 0.31), faded in below 0.05 rad/s;
-- **viscous loss and back-EMF:** about 0.021 N·m·s/rad, reduced at high duty;
+- **gear friction:** a constant term plus one proportional to the transmitted torque, `c0 + c1·|τ|` (about 8 mN·m and 0.31), faded in below 0.05 rad/s;
+- **viscous loss and back-EMF:** about 0.043 N·m·s/rad, reduced at high duty;
 - **rotor inertia:** feedforward from the planned acceleration, plus feedback that switches off below 0.3 rad/s.
 
 The image loads these settings at power-up, and register 324 reads them back ([register map](registers.md)).
@@ -63,13 +63,13 @@ The image loads these settings at power-up, and register 324 reads them back ([r
 
 | Field | Unit | Range | What it adds |
 | --- | --- | --- | --- |
-| `friction` | N·m | 0–0.1 | Coulomb friction, signed by the velocity |
+| `friction` | N·m | 0–0.2 | Coulomb friction, signed by the velocity |
 | `friction_load` | — | 0–1 | extra friction per N·m of load torque |
 | `friction_speed` | rad/s | 0.01–5 when either friction term is used | the velocity over which friction fades in |
-| `damping` | N·m·s/rad | 0–0.05 | viscous loss and back-EMF |
-| `inertia_ff` | kg·m² | 0–0.01 | × the planned acceleration of a move |
-| `inertia_fb` | kg·m² | 0–0.005 | rotor-inertia cancellation × the estimated acceleration |
-| `boost`, `boost_s` | N·m, s | 0–0.3, 0–0.02 | a torque kick after a direction change |
+| `damping` | N·m·s/rad | 0–0.1 | viscous loss and back-EMF |
+| `inertia_ff` | kg·m² | 0–0.02 | × the planned acceleration of a move |
+| `inertia_fb` | kg·m² | 0–0.01 | rotor-inertia cancellation × the estimated acceleration |
+| `boost`, `boost_s` | N·m, s | 0–0.6, 0–0.02 | a torque kick after a direction change |
 | `accel_filter_shift`, `fast_accel` | —, bool | 0–7 | how that acceleration is filtered, and whether it comes from the fast tracker |
 
 `torque` is the compensation torque added at the last control tick (N·m). It is read only: `set_compensation()` and `==` ignore it. `active` is true when any term adds torque; the filter settings alone add nothing.
@@ -84,7 +84,7 @@ servo.set_compensation(Compensation.off())              # all off
 servo.set_compensation(servo.default_compensation())    # the power-up table for this servo's model again
 ```
 
-`set_compensation()` checks every field against the firmware's bounds before anything is sent (`InvalidArgument`). It works while torque is on and lasts until the next boot. `configure()` picks its default gains by whether compensation is active, so configure again (while OFF) after switching it. The default 3.5 / 0.10 gains are tuned with compensation on. On the bench, those gains buzzed at hold (about 30 Hz) on a servo with its compensation zeroed. With compensation off, use the plain defaults (`configure()` picks them) or your own.
+`set_compensation()` checks every field against the firmware's bounds before anything is sent (`InvalidArgument`). It works while torque is on and lasts until the next boot. `configure()` picks its default gains by whether compensation is active, so configure again (while OFF) after switching it. The default 7.0 / 0.20 gains are tuned with compensation on. On the bench, those gains buzzed at hold (about 30 Hz) on a servo with its compensation zeroed. With compensation off, use the plain defaults (`configure()` picks them) or your own.
 
 The comp images also load a duty-dependent back-EMF reduction and a near-stop gate for the inertia feedback. The released images can't read or change those two.
 
@@ -92,7 +92,7 @@ The comp images also load a duty-dependent back-EMF reduction and a near-stop ga
 
 ## Protections
 
-The firmware turns torque OFF and latches a fault for three protections. The only other faults are integrity checks: `sensor` when more than 5 % of encoder or ADC samples in 1 s are bad, and `timing` when more than 5 % of control ticks in 1 s miss their deadline ([fault names](troubleshooting.md#fault-names)). The limits below are the defaults after every boot; you can change the upper voltage, temperature and current limits until the next boot (see below), and a current limit of 0 turns the overload protection off. There are no travel or speed trips, and no communication timeout unless you enable the opt-in [command lease](#command-lease).
+The firmware turns torque OFF and latches a fault for three protections. The other faults are integrity checks, mainly: `sensor` when more than 5 % of encoder or ADC samples in 1 s are bad, `timing` when more than 5 % of control ticks in 1 s miss their deadline, and, only if you turn on the [driver fault check](#driver-options-release-19) (off by default), `driver` when the motor driver holds its fault line low for 25.5 ms ([fault names](troubleshooting.md#fault-names)). The limits below are the defaults after every boot; you can change the upper voltage, temperature and current limits until the next boot (see below), and a current limit of 0 turns the overload protection off. There are no travel or speed trips, and no communication timeout unless you enable the opt-in [command lease](#command-lease).
 
 | Condition | Default | Fault name |
 | --- | --- | --- |
@@ -152,7 +152,7 @@ From release 16 (register map ABI 4), `set_torque(nm)` commands torque directly 
 It takes effect at the next 2 kHz control tick, so within 0.5 ms.
 
 - **What leaves torque mode:** `release_torque()`, `set_duty()`, `disable()` and any fault. After `release_torque()`, the PD holds where the joint is.
-- **Limits:** the 2 N·m torque limit that `configure()` writes and full duty bound the command. The voltage, temperature and current protections and an opt-in [command lease](#command-lease) apply as always.
+- **Limits:** the 4 N·m torque limit that `configure()` writes and full duty bound the command. The voltage, temperature and current protections and an opt-in [command lease](#command-lease) apply as always.
 - **While torque mode is active:**
   - `move()` is refused with error 7;
   - an accepted torque command renews a running lease;
@@ -162,15 +162,15 @@ It takes effect at the next 2 kHz control tick, so within 0.5 ms.
 
 The commanded torque is a request passed through the actuator model, not a measurement at the horn. The model's friction, back-EMF and inertia constants were fitted on a bench servo, so expect differences on yours (see [torque estimates](torque.md)).
 
-**Gravity compensation:** with `compensate=False`, a command of each joint's gravity torque lets the arm carry its own weight, and gear friction holds it wherever it is released. The [teach-mode example](../examples/gravity_teach.py) computes the gravity torque from a robot model at 100 Hz and calibrates a per-joint scale. Models often overstate gravity, so calibrate before using the full model torque.
+**Gravity compensation:** with `compensate=False`, a command of each joint's gravity torque lets the arm carry its own weight, and gear friction holds it wherever it is released. The [teach-mode example](../examples/gravity_teach.py) computes the gravity torque from a robot model at 100 Hz and calibrates a per-joint scale. Real and model gravity torques differ (0.80–1.38 of the URDF's on our arm), so calibrate before using the full model torque.
 
-**A light joint in compensated torque mode is almost frictionless.** The compensation adds friction torque in the direction of motion (about 4 mN·m plus 0.31 × the command), and cancels part of the rotor's inertia. So even a small torque keeps accelerating a light joint, and an opposing command smaller than that friction share barely brakes it. On hardware, an XL330 gripper reached 5–6 rad/s within 0.15 s at 0.02 N·m. With 0.01 N·m, a following −0.01 N·m pulse did not stop it before it had travelled 30°. Start with short pulses. To stop a joint, use `release_torque()` (position hold); use `compensate=False` when you want friction to damp the motion.
+**A light joint in compensated torque mode is almost frictionless.** The compensation adds friction torque in the direction of motion (about 8 mN·m plus 0.31 × the command), and cancels part of the rotor's inertia. So even a small torque keeps accelerating a light joint, and an opposing command smaller than that friction share barely brakes it. On hardware, an XL330 gripper reached 5–6 rad/s within 0.15 s at 0.04 N·m (0.02 in the units before 0.4.0). With 0.02 N·m, a following −0.02 N·m pulse did not stop it before it had travelled 30°. Start with short pulses. To stop a joint, use `release_torque()` (position hold); use `compensate=False` when you want friction to damp the motion.
 
-The default limit of 2 N·m is far above what the motor can deliver at full duty: a few tenths of a N·m at 5 V. In practice, duty saturation bounds the torque, so a request beyond the stall torque delivers about the stall torque. `control_mode()` reports `saturated` when a request needs more than full duty, and `limited` when the configured limit clipped it. `configure()` always writes this 2 N·m limit; clip the request in your own code if you need a lower one.
+The default limit of 4 N·m is far above what the motor can deliver at full duty: a few tenths of a N·m at 5 V. In practice, duty saturation bounds the torque, so a request beyond the stall torque delivers about the stall torque. `control_mode()` reports `saturated` when a request needs more than full duty, and `limited` when the configured limit clipped it. `configure()` always writes this 4 N·m limit; clip the request in your own code if you need a lower one.
 
 ```python
-servo.set_torque(0.02)      # 20 mN·m at the horn, in the joint's + direction
-servo.set_torque(-0.02)     # reverse
+servo.set_torque(0.04)      # 40 mN·m at the horn, in the joint's + direction
+servo.set_torque(-0.04)     # reverse
 servo.release_torque()      # back to position control, holding here
 ```
 
@@ -253,6 +253,21 @@ new = bus.servo(2).set_id(6)    # the servo must be OFF, and ID 6 free on the bu
 - **Updates.** A reinstall may erase the ID log. `install.update()` puts the ID back when the new release has an ID log. A release without one is refused unless `allow_id_change=True`, because the servo would move to its stock ID.
 - **Keep the power on.** Each change appends a record to the settings-log page. About once every 250 writes the page is full, and the firmware re-formats it: erase, header, the other saved setting written back, then the new record (about 35 ms). A power cut in that window loses both the logged ID and any saved start-up rate: the servo then answers at its stock ID, at 1 Mbaud. Do not cut power during `set_id`, `save_baud` or `set_baud(save=True)`.
 
+## Driver options (release 19)
+
+Release 19 (ABI 7, feature `'driver_options'`) adds two options for the motor driver, both off by default and RAM only (off again after every boot):
+
+```python
+status = servo.set_driver_options(brake=True, fault_check=True)   # torque OFF only; returns a DriverStatus
+print(status.brake, status.fault_check, status.checked, status.lows, status.run, status.run_max)
+servo.driver_status()                                              # read the options and counters again
+```
+
+- **Brake.** With `brake=True`, `set_duty(0)` (register 260) and `set_torque(0, compensate=False)` (268) brake: the driver shorts the motor through both low sides. The PD brakes only when its output rounds to zero duty. `set_torque(0)` with compensation (264) does **not** brake: a loaded joint falls faster than with torque OFF. Torque OFF and every fault still coast. Braking current bypasses the current sense, so the current reading and the I²t shutoff do not see it.
+- **Fault check.** With `fault_check=True`, 51 lows in a row (25.5 ms) on the driver's fault line latch the fault `driver` and turn the servo OFF; `clear_faults()` clears it. A real driver cut-out has not been seen on hardware, so this path is untested against a real fault.
+- **Rules.** `set_driver_options` sets both options (an argument left out is off), zeroes the counters, needs the servo OFF (`Refused`, nothing written) and accepts only `bool` values. Before release 19 it and `driver_status()` raise `NotSupported`, naming the `update` command. Raw access is register 1156: a 1-byte write (bit 0 brake, bit 1 fault check) and a 16-byte read; see the [register map](registers.md).
+- **Simulator.** `Bus.simulated()` stores and reports the options but models no run-on, so the brake changes no simulated motion.
+
 ## Baud rates and the start-up rate
 
 Release 18 runs at seven rates: 9,600, 57,600, 115,200 baud and 1, 2, 3 and 4 Mbaud (the stock XL330 rates up to 4 Mbaud). `openxl330.BAUD_RATES` lists them in code order, and `openxl330.SCAN_BAUDS` in the order `scan(all_bauds=True)` tries them. Older releases switch between 1, 2 and 3 Mbaud only, and `set_baud` refuses another rate with `NotSupported` (naming the `update` command) while one of them is on the bus.
@@ -266,7 +281,7 @@ bus.servo(3).clear_saved_baud()            # servo 3 starts at 1 Mbaud again aft
 - **Saving.** With `save=True`, every servo in `ids` must be OFF and run a release 18 performance image with a writable settings log; this is checked before anything is written (`NotSupported` / `Refused`). After the switch each confirmed servo saves the rate (register 1148) and reads it back. `saved` lists those that did; `unsaved` maps any that did not to the reason, and their switch stands. `servo.save_baud()` saves the rate the servo runs at now; `servo.clear_saved_baud()` drops it.
 - **Power-up.** A servo starts at its saved rate, else the rate its device block names, else 1 Mbaud. When that is not 1 Mbaud, it first listens at 1 Mbaud for 200 ms. A ping to it (or to the broadcast ID) inside those 200 ms, or an accepted baud write, keeps it under the host's control: after a ping it stays at 1 Mbaud for that power cycle, and its saved rate is kept. `servo.baud_settings()` returns `saved`, `startup` (the rate this power cycle started at), its `source` and the window's `boot_state` (`'none'`, `'waiting'`, `'switched'` or `'rescued'`). A device block that names 1 Mbaud reads `source` `'default'`, like no device block.
 - **Finding a servo.** `bus.scan(all_bauds=True)` and `openxl330 scan --all-bauds` look at all seven rates. At 9,600 baud a status reply outlasts its broadcast ping slot, so close IDs collide; the scan then pings each ID in turn, which takes about 15 s.
-- **Mixed buses.** A stock servo can share the bus with openxl330 servos when every ID is unique. The firmware never sees servos at other rates, so `set_baud` and `set_id` check the IDs at the other rates themselves and refuse a collision. `set_baud` refuses while a stock servo answers at the current rate, because it would not follow the switch; a stock servo already at the new rate may stay when its ID is free. Not yet tested on hardware.
+- **Mixed buses.** A stock servo can share the bus with openxl330 servos when every ID is unique. The firmware never sees servos at other rates, so `set_baud` and `set_id` check the IDs at the other rates themselves and refuse a collision. `set_baud` refuses while a stock servo answers at the current rate, because it would not follow the switch; a stock servo already at the new rate may stay when its ID is free. Tested on hardware at 1 Mbaud with torque off only (one stock servo next to five openxl330 servos).
 - **Updates and reboots.** `install.update()` keeps a saved rate: it clears it before the install (the settings log survives an install, and the new image must come up at 1 Mbaud) and saves it again after the verification. A logging image has no settings log, so updating to one drops the rate and the receipt's warnings say so. `servo.reboot()` meets a release 18 servo at its start-up rate and moves it back to the bus rate.
 
 ## Installer, raw protocol and diagnostics

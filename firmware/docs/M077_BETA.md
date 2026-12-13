@@ -44,9 +44,11 @@ High-pass damping stays off.
 **Other constants:**
 - **Jump gate** (`APP_JUMP_COUNTS`): 32 counts per tick, about 98 rad/s at the output (M288: 12). The M077 no-load speed is 40-48 rad/s.
 - **Motion block** (read 1088, `firmware/motion.h`): the M288 fit scaled the same way. The speed clamp is 64 rad/s.
-- **Host defaults** (config 320): K = 0.0504 × r = 0.013544 N·m/V (Q24 227225).
-  - Gains with the compensation loaded: Kp 0.253 N·m/rad, Kd 0.0072 N·m·s/rad.
-  - Gains with the compensation zeroed: Kp 0.123, Kd 0.0031.
+- **Host defaults** (config 320), in the units of openxl330 0.4.0 and later: K = 0.1008 × r = 0.0271 N·m/V.
+  - Gains with the compensation loaded: Kp 0.505 N·m/rad, Kd 0.0144 N·m·s/rad (the M288's 7.0 and 0.20, × r²).
+  - Gains with the compensation zeroed: Kp 0.247 N·m/rad, Kd 0.0062 N·m·s/rad (the M288's 3.42 and 0.086, × r²).
+  - The firmware word for K is 227225. It is N·m/V in Q23: 227225 / 2^23 = 0.0271. The gain words are Q15. One firmware torque unit (TU in `firmware/joint_control.h`) is 2 N·m.
+  - In the units before 0.4.0 the same words read half as large: K 0.0135, Kp 0.253 and 0.123, Kd 0.0072 and 0.0031. Double any number from that time before you use it.
   - Never use the M288 gains on an M077.
 
 ## Safety

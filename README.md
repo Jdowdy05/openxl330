@@ -17,7 +17,7 @@
        alt="What makes openxl330 different. 2 kHz torque PD: torque-based position control running at 2 kHz on the servo. Torque in real units: torque commands and feedback in N·m; Kp in N·m/rad, Kd in N·m·s/rad (see Notes at the end). Gear-train compensation: compensation for gear-train friction, back-EMF and rotor inertia. Protections you set: adjustable voltage, temperature and I²t limits; no travel or speed cut-offs. Lower lag: 53 ms best-fit lag vs 76–102 ms for stock in a like-for-like chirp test. Fast group bus: Fast Sync Read and grouped Sync Write at 1, 2 or 3 Mbaud.">
 </picture>
 
-**What's new in 0.3.0:** fast18 firmware with seven baud rates (9,600 baud to 4 Mbaud) and a saved start-up rate, and typed calls for GUI front ends (protections, compensation, PD settings, data acquisition, install progress). See the [changelog](https://github.com/Jdowdy05/openxl330/blob/main/CHANGELOG.md).
+**What's new in 0.4.0:** torque numbers now use a corrected torque constant (twice the old numbers, see "Upgrading from 0.3" below), fast19 firmware with optional motor-driver brake and fault check, and an XL330 actuator model for simulators. See the [changelog](https://github.com/Jdowdy05/openxl330/blob/main/CHANGELOG.md).
 
 # openxl330
 
@@ -47,7 +47,7 @@ Two more results from the same session:
 How we tested, and caveats:
 
 - **One arm, two takes:** one five-joint arm plus a gripper, and two takes per condition. The table shows the typical take: with two takes, the worse openxl330 run and the better stock run.
-- **Same commands:** both firmwares got the same 100 Hz stream of plain position goals over a BusLinker adapter at 1 Mbaud (macOS). Telemetry was read every other cycle, at 50 Hz. openxl330 ran fast17 with Kp 3.5 N·m/rad and Kd 0.10 N·m·s/rad.
+- **Same commands:** both firmwares got the same 100 Hz stream of plain position goals over a BusLinker adapter at 1 Mbaud (macOS). Telemetry was read every other cycle, at 50 Hz. openxl330 ran fast17 with Kp 7.0 N·m/rad and Kd 0.20 N·m·s/rad (3.5 and 0.10 in the units before 0.4.0).
 - **End-effector error:** the 3D distance between the tip computed from the joint readings and the target, through the arm's kinematic model.
 - **Video sync:** the stock takes are synced to the video on the start of motion, because their status LEDs were not visible to the camera. The openxl330 takes use the LEDs. The numbers come from the telemetry and do not depend on the video sync.
 - **Power wiring:** fast moves needed thicker motor power cables. With thin cables, supply-voltage excursions at the far end of the chain tripped openxl330's supply-voltage protection (`voltage` fault, 0x400); the firmware does not record which bound tripped. Stock firmware ignores input-voltage errors by default.
@@ -59,7 +59,7 @@ The earlier single-servo pendulum tests (chirp, steps and sag) are on [their own
 
 With a torque command per joint, the arm can carry its own weight while you move it by hand. In the [teach-mode example](https://github.com/Jdowdy05/openxl330/blob/main/examples/gravity_teach.py), each joint gets a scaled share of the gravity torque from your own robot model, through the raw motor-torque command. Gear friction then holds the arm wherever you let go.
 
-On our arm it held within 0.18° of where it was released, with no dither, while moving freely under one finger. In a separate 10 s hands-off check, the joints it carried stayed within 0.09° (one encoder count). The example also calibrates the per-joint scale. Our arm needed 0.40–0.69 of the model's gravity torque. Read the safety notes at the top of the example before running it.
+On our arm it held within 0.18° of where it was released, with no dither, while moving freely under one finger. In a separate 10 s hands-off check, the joints it carried stayed within 0.09° (one encoder count). The example also calibrates the per-joint scale. Our arm needed 0.80–1.38 of the model's gravity torque (0.40–0.69 in the units before 0.4.0). Read the safety notes at the top of the example before running it.
 
 ## Quickstart
 
@@ -88,21 +88,50 @@ Use Python 3.10 or later.
 pip install openxl330
 ```
 
+The graphical tool is a separate package, openxl-studio. Once it is on PyPI, `pip install "openxl330[studio]"` installs it together with openxl330; plain `pip install openxl330` stays without Qt.
+
 To install from a checkout instead, build the wheel and source archive from the source tree, then install the wheel in your environment.
 
 ```sh
 python -m pip install build
 python -m build
-python -m pip install dist/openxl330-0.3.0-py3-none-any.whl
+python -m pip install dist/openxl330-0.4.0-py3-none-any.whl
 ```
+
+## Upgrading from 0.3
+
+**Torque numbers in 0.4.0 are twice as large as in 0.3.0 for the same servo behaviour.** The torque constant is now 0.1008 N·m/V (the old value was about half the real one; [the evidence](https://github.com/Jdowdy05/openxl330/blob/main/docs/models.md#where-the-xl330-m288s-torque-constant-comes-from)). A 0.3.0 script with hard-coded gains, such as `configure(3.5, 0.10)`, still runs on 0.4.0 with no error, but at half the stiffness. To keep the same behaviour, double these numbers:
+
+- Kp and Kd: `configure` and `set_gains`, on a servo and on a group, and the command line's `openxl330 configure --kp` and `--kd`;
+- torque commands (`set_torque`);
+- torque limits and the torque constant, where a script builds the PD configuration itself (`registers.pd_config`'s gain and limit);
+- the `Compensation` fields `friction`, `damping`, `inertia_ff`, `inertia_fb` and `boost`;
+- the `Model` fields `k_nm_per_v`, `kp_comp`, `kd_comp`, `kp_plain` and `kd_plain`, if a script builds its own `Model`;
+- gravity scales saved under 0.3.0 for `examples/gravity_teach.py --scales`: they now give half the gravity support, so the arm sags when you let go of it. Double them, or calibrate again.
+
+`friction_load`, `friction_speed`, `boost_s`, `accel_filter_shift`, positions, velocities, currents, duty, temperature and voltage do not change. Torques, gains, the torque constant and the torque limit that the library reads back are also twice as large. A script that calls `configure()` with no gains needs no change (the defaults moved from 3.5 / 0.10 to 7.0 / 0.20).
+
+**Do the servos need an update too?**
+
+- **With openxl330's own API or command line: no.** Servos on fast18 keep working and need no reinstall, because the firmware words are unchanged.
+- **With the compat layer (LeRobot, Reachy Mini, `StockTable`): yes, before you run a script.** The compat layer serves only the release this openxl330 bundles, fast19. On a servo still running fast18 the script stops with `NotSupported`. Update every servo with `openxl330 update`, or stay on openxl330 0.3.0: fast19 has not yet run on the six-servo arm or through openxl330's own commands. The stock-unit P and D gains in such a script need no change, because openxl330 converts them.
+
+Upgrade openxl330 on every computer before you update a servo: openxl330 0.3.0 refuses a servo running fast19. The full list is in the [changelog](https://github.com/Jdowdy05/openxl330/blob/main/CHANGELOG.md).
 
 ## Supported hardware
 
 The installer supports the **XL330-M288** (model 1200). The proven starting combinations use stock firmware V50, V52 or V53 and retained loader v6. The **XL330-M077** (model 1190) is a **beta**: its constants are estimated from its gear ratio, not yet measured on hardware, and installing on one needs `--beta` (see [servo models](https://github.com/Jdowdy05/openxl330/blob/main/docs/models.md)). Use a half-duplex TTL Dynamixel adapter and a separate servo power supply. See [wiring](https://github.com/Jdowdy05/openxl330/blob/main/docs/wiring.md) and [adapter setup](https://github.com/Jdowdy05/openxl330/blob/main/docs/adapters.md).
 
-Set a unique ID for each servo in Dynamixel Wizard while it still runs stock firmware. Install one servo at a time using the [install guide](https://github.com/Jdowdy05/openxl330/blob/main/docs/install.md). This release keeps the ID in the servo’s nonvolatile settings and starts at 1 Mbaud after each boot, unless you save another start-up rate (`openxl330 set-baud --to 115200 --save`; it runs at 9,600 baud to 4 Mbaud). Installing keeps the ID the servo has on its stock firmware, so set a unique ID in Dynamixel Wizard first; afterwards change it over the bus with `openxl330 set-id` (Dynamixel Wizard cannot change the ID of a servo running openxl330).
+Install one servo at a time using the [install guide](https://github.com/Jdowdy05/openxl330/blob/main/docs/install.md). This release keeps the ID in the servo’s nonvolatile settings and starts at 1 Mbaud after each boot, unless you save another start-up rate (`openxl330 set-baud --to 115200 --save`; it runs at 9,600 baud to 4 Mbaud). Installing keeps the ID the servo has on its stock firmware, so set a unique ID in Dynamixel Wizard first; afterwards change it over the bus with `openxl330 set-id` (Dynamixel Wizard cannot change the ID of a servo running openxl330).
 
-**Tested on hardware so far (macOS):** the bundled firmware, `fw231-comp2-fast18`, has run on the six-servo XL330-M288 arm above, over a U2D2, installed and checked with the project's bench tools. That covered:
+**Tested on hardware so far (macOS):** the bundled firmware, `fw231-comp2-fast19`, was qualified on two pendulum-loaded XL330-M288 servos with the project's bench tools (that build differs from the bundled one only in its source-ID bytes: see [firmware/README.md](https://github.com/Jdowdy05/openxl330/blob/main/firmware/README.md)). It has not yet run on the six-servo arm, and not yet through openxl330's own commands. That qualification covered:
+
+- installation over fast18, with the start-up state identical to fast18's;
+- the single-servo regression checks, grouped reads and a traffic soak with the driver options off, with a worst-case control tick within a few microseconds of fast18's on the same servos (one check, the small torque pulses, cannot be judged with a pendulum attached and failed there on fast18 and fast19 alike);
+- a saved start-up rate and the power-on reset reason across real power cycles, with both driver options cleared by a power-up;
+- the brake option (a joint's run-on after a duty pulse, coasting against braking) and the driver fault check (counters while holding, braking and driving into a stall at full duty, no false trip), with both on under grouped traffic.
+
+Its predecessor fast18 (release 18) had run on the six-servo XL330-M288 arm above, over a U2D2, installed and checked with the project's bench tools. That covered:
 
 - grouped reads at 1 and 3 Mbaud, and a 4 Mbaud traffic soak with torque off and with the arm holding still;
 - a saved start-up rate across a power cycle (57,600 and 9,600 baud), the 1 Mbaud rescue window, and a scan at all seven rates;
@@ -121,7 +150,7 @@ Its controller is the one release 17 (`fw231-comp2-fast17`) ran on the same arm,
 - the raw torque command (teach mode);
 - an over-the-bus ID change across a power cycle.
 
-Not yet tested on hardware: `openxl330 install` from stock with release 18 (`flash-all` ran the same install steps, from a stock servo at 1 Mbaud), `openxl330 recover` with release 18, the logging image (`update --variant logging` and the DAQ drain), a bus mixing stock and openxl330 servos with torque on, sensor reacquire after an encoder dropout, armed behaviour between 7 and 8 V, the 65 °C shutoff, and the XL330-M077 images.
+Not yet tested on hardware: fast19 on the six-servo arm and through openxl330's own commands, a real motor-driver cut-out (the driver fault check's fault path), `openxl330 install` from stock with release 18 or 19 (`flash-all` ran the same install steps, from a stock servo at 1 Mbaud), `openxl330 recover` with release 18 or 19, the logging image (`update --variant logging` and the DAQ drain), a bus mixing stock and openxl330 servos with torque on, sensor reacquire after an encoder dropout, armed behaviour between 7 and 8 V, the 65 °C shutoff, and the XL330-M077 images.
 
 ## Protections
 
@@ -131,7 +160,7 @@ The firmware turns torque OFF and latches a fault for three protections:
 - **Temperature** at 65 °C or above.
 - **Current overload** above 1.0 A RMS (I²t, time constant about 2 s).
 
-These defaults apply after every boot, and you can change the limits. There are no travel or speed cut-offs. The only other faults are integrity checks: `sensor` when more than 5 % of encoder or ADC samples in 1 s are bad, and `timing` when more than 5 % of control ticks in 1 s miss their deadline. The [API guide](https://github.com/Jdowdy05/openxl330/blob/main/docs/api.md#protections) shows how to read them.
+These defaults apply after every boot, and you can change the limits. There are no travel or speed cut-offs. The other faults are integrity checks, mainly: `sensor` when more than 5 % of encoder or ADC samples in 1 s are bad, `timing` when more than 5 % of control ticks in 1 s miss their deadline, and, only if you turn on the driver fault check (off by default), `driver` when the motor driver holds its fault line low for 25.5 ms. The [API guide](https://github.com/Jdowdy05/openxl330/blob/main/docs/api.md#protections) shows how to read them.
 
 The voltage check acts on a single reading. On a long daisy chain with thin power cables, fast current reversals can briefly push the supply at the far end outside the 3.5–8.0 V window, so keep the power wiring short and thick.
 
@@ -140,19 +169,20 @@ The voltage check acts on a single reading. On a long daisy chain with thin powe
 - [Quickstart](https://github.com/Jdowdy05/openxl330/blob/main/docs/quickstart.md), [install](https://github.com/Jdowdy05/openxl330/blob/main/docs/install.md), [wiring](https://github.com/Jdowdy05/openxl330/blob/main/docs/wiring.md) and [adapters](https://github.com/Jdowdy05/openxl330/blob/main/docs/adapters.md)
 - [API guide](https://github.com/Jdowdy05/openxl330/blob/main/docs/api.md), [register map](https://github.com/Jdowdy05/openxl330/blob/main/docs/registers.md), [torque estimates and commands](https://github.com/Jdowdy05/openxl330/blob/main/docs/torque.md) and [gripper](https://github.com/Jdowdy05/openxl330/blob/main/docs/gripper.md)
 - [Servo models](https://github.com/Jdowdy05/openxl330/blob/main/docs/models.md), [troubleshooting](https://github.com/Jdowdy05/openxl330/blob/main/docs/troubleshooting.md) and [known limitations](https://github.com/Jdowdy05/openxl330/blob/main/docs/limitations.md)
+- **Simulating the servo:** [actuator-model/](https://github.com/Jdowdy05/openxl330/blob/main/actuator-model/README.md) has the XL330-M288 actuator model (equations, parameters, MuJoCo files and a Python reference) to copy into your simulator. `pip install openxl330` does not install it.
 - [Changelog](https://github.com/Jdowdy05/openxl330/blob/main/CHANGELOG.md), which also lists what each firmware release added
 
 Use `openxl330 version` to check the bundled release and `openxl330 status --ids 1-3 --port /dev/ttyUSB0` to check what the servos are running.
 
 ## Using stock Dynamixel software (beta)
 
-`openxl330.compat` lets software written for stock XL330 servos drive openxl330 servos. It translates on the host, so nothing changes in the firmware and nothing is written to a servo's nonvolatile memory. It provides:
+`openxl330.compat` lets software written for stock XL330 servos drive openxl330 servos. It translates on the host, so nothing changes in the firmware and nothing is written to a servo's nonvolatile memory. It serves only servos that run the release this openxl330 bundles, so run `openxl330 update` on them after you upgrade openxl330. It provides:
 
 - `StockTable`: the stock control table (names, addresses, units) for any code that uses stock register names;
 - a stand-in bus for Hugging Face LeRobot 0.7 (`pip install "openxl330[lerobot]"`);
 - the Pollen Robotics Reachy Mini motor-controller API.
 
-It has been tested against simulated servos and LeRobot's own bus class, not yet on hardware. See [compatibility with stock Dynamixel software](https://github.com/Jdowdy05/openxl330/blob/main/docs/compat.md).
+It has been tested against simulated servos and LeRobot's own bus class. The layer itself has not run on hardware; only the gains it maps to were checked. See [compatibility with stock Dynamixel software](https://github.com/Jdowdy05/openxl330/blob/main/docs/compat.md).
 
 ## Firmware source
 
@@ -164,7 +194,7 @@ The firmware source of the bundled release is in [firmware/](https://github.com/
 
 ## Known limitations
 
-The logging images cannot change IDs (no room for the ID log). A stuck encoder bus needs a power cycle; the bus-clear fix did not fit in flash. The voltage protection trips on a single low reading (see Protections). There is no graphical tool yet. See [known limitations](https://github.com/Jdowdy05/openxl330/blob/main/docs/limitations.md).
+The logging images cannot change IDs (no room for the ID log). A stuck encoder bus needs a power cycle; the bus-clear fix did not fit in flash. The voltage protection trips on a single reading (see Protections). openxl330 itself is a Python library and a command-line tool; the graphical tool is a separate package, openxl-studio (see "Install the Python package" above). See [known limitations](https://github.com/Jdowdy05/openxl330/blob/main/docs/limitations.md).
 
 ## Adapters
 

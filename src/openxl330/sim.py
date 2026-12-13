@@ -24,6 +24,13 @@ when it is not 1M the servo listens at 1 Mbaud for 200 ms (1.5 s before release 
 page's write protection (SimServo.log_wrp, 0x80 = reported, writable; 0x81..0x83 = protected: 1144 and 1148 answer 7).
 The logging images have no settings log (1148: write 7, read 4). Broadcast-ping replies whose 3 ms ID slots are
 shorter than a reply's wire time (below about 47 kbaud: 9600) overlap and corrupt each other, as on a real bus.
+Release 19 (ABI 7, fast19): write 1156 stores the two RAM driver options (bit 0 brake at zero duty (260 = 0, 268 = 0;
+not 264 = 0), bit 1 the PA12 driver-fault check; OFF only, zeroes the counters) and read 1156 reports them with the
+counters; before release 19 it answers 7 (write) and 4 (read).
+The simulator stores and reports the brake but changes no simulated motion: its duty
+and torque models have no inertia, so there is no run-on for the brake to shorten. `checked` counts 2 kHz ticks while
+enabled with the check on; lows, run and run_max stay 0 (no driver fault is simulated). Fault bit 2048 ('driver') can
+be set by a test through `faults` and is cleared by 126 like the others.
 
 Motion: a first-order position model. While ARMed the position follows the reference with a 10 ms lag and at most
 6 rad/s; open-loop duty drives it at duty x 11.1 rad/s. The rules follow FW231 (app.c, joint_control.c):
@@ -46,13 +53,13 @@ Motion: a first-order position model. While ARMed the position follows the refer
   * a logging image (release variant '-log') keeps the DAQ ring: a 32-record ring filled every `decimation` (840, 1..4)
     ticks, ON or OFF, with the model stepped to each record's time; a full ring counts drops (status word 108); ARM
     empties it and zeroes the drops; read 1536 pops records and zero-fills; the acceleration column reads 0.
-  * release 16+ (a bundled release with ABI 4): 264 / 268 take a torque command (N*m Q24, compensated / raw) while
+  * release 16+ (a bundled release with ABI 4): 264 / 268 take a torque command (N*m Q23, compensated / raw) while
     configured, OFF or ARMed; INT32_MIN to 260, 264 or 268 leaves torque or duty mode (the shaft's position becomes the
     target); duty and torque exclude each other; a target (256) answers 7 in torque mode; OFF, a fault and an expired
     'hold' lease leave it (an expired 'hold' lease also refuses 264/268 with 7). While ARMed in torque mode the shaft
-    turns at torque / 0.0214 N*m*s/rad (compensated; raw: less 4 mN*m of friction), at most the no-load speed. This is a
+    turns at torque / 0.0428 N*m*s/rad (compensated; raw: less 8 mN*m of friction), at most the no-load speed. This is a
     crude viscous model: on hardware a light joint in compensated torque mode is almost frictionless and accelerates far
-    faster (a gripper reached 5-6 rad/s within 0.15 s at 0.02 N*m), so do not size real pulses from it. Read 640
+    faster (a gripper reached 5-6 rad/s within 0.15 s at 0.04 N*m), so do not size real pulses from it. Read 640
     reports the mode (word 13 bits 2-3, bit 1 duty), the request after the configured limit (word 4: the torque command,
     or the PD output kp*error + kd*(v_ref - v) while ARMed in position mode) and the controller flags (word 9: 2 saturated, 8
     limited). Unlike the firmware, the simulator leaves the gear-train compensation's share out of word 4 and of the
@@ -70,7 +77,8 @@ import zlib
 from . import images, models
 from ._protocol import framing
 from .errors import InvalidArgument
-from .registers import (BAUD_RATES, BAUD_SOURCES, BOOT_STATES, COMP_MAGIC, CONFIG_MAGIC, DEVCFG_BYTES, DEVCFG_OFFSET,
+from .registers import (TORQUE_Q,
+                        BAUD_RATES, BAUD_SOURCES, BOOT_STATES, COMP_MAGIC, CONFIG_MAGIC, DEVCFG_BYTES, DEVCFG_OFFSET,
                         FW231_MARKER, MAX_REFERENCE_TICKS, MAX_TARGET_COUNTS, MIN_TARGET_COUNTS, RATE_CODES,
                         RESCUE_WINDOW_S, SAVE_BAUD_KIND, SAVE_BAUD_MAGIC, encode_release_id, motion_model,
                         parse_devcfg)
@@ -80,8 +88,8 @@ COUNTS_PER_RAD = 4096 / (2 * math.pi)
 MAX_SPEED = 6.0                   # rad/s: the fastest the model follows a target
 NO_LOAD_SPEED = 11.1              # rad/s at full duty (open loop)
 LAG = 0.01                        # s: first-order lag of the position behind the reference
-VISCOUS = 0.0214                  # N*m*s/rad: the torque-mode model's speed per N*m (the comp's b)
-RAW_FRICTION = 0.004              # N*m the raw torque mode loses to friction (no compensation)
+VISCOUS = 0.0428                  # N*m*s/rad: the torque-mode model's speed per N*m (the comp's b)
+RAW_FRICTION = 0.008              # N*m the raw torque mode loses to friction (no compensation)
 STEP = 0.001                      # s: integration step
 DUTY_PD = -2 ** 31                # write 260: back to PD
 # The synthetic retained-loader region every SimServo starts with (loader= gives another): a fill pattern whose last
@@ -259,6 +267,7 @@ class SimServo:
         self.gains = None; self.pending_banner = False
         self.token = 0; self.config_epoch = 0; self.config = None; self.comp = bytes(40)
         self.lease = dict(ms=0, action=0, state=0, last=0.0, expiries=0)
+        self.driver = dict(options=0, checked=0, lows=0, run=0, run_max=0); self._driver_frac = 0.0   # 1156 (fast19+)
         self.gap_us, self.fast_start, self.fast_sent, self.fast_abandoned, self.irq_started = 0, 1, 0, 0, 0   # 1080/1084
         self.fast_armed = 0
         self.fsr_seen, self.fsr_rows = 0, 0                                     # read-1080 words 8, 9
@@ -334,6 +343,11 @@ class SimServo:
         """Release 18 (ABI 6): the seven rates, the 200 ms window, the WRP report."""
         return (self.mode == 'app' and bool(self.release_id) and self.release_id['number'] >= 18
                 and self.release_id['abi'] >= 6)
+
+    def _fast19(self):
+        """Release 19 (ABI 7): driver options (1156) and the 'driver' fault."""
+        return (self.mode == 'app' and bool(self.release_id) and self.release_id['number'] >= 19
+                and self.release_id['abi'] >= 7)
 
     def _has_settings_log(self):
         """fast18+ performance images: register 1148 and the saved rate (the logging builds have no log page)."""
@@ -525,7 +539,7 @@ class SimServo:
             error = (self._reference(t) - self.position) / COUNTS_PER_RAD
             v_ref = (self._reference(t + 0.0005) - self._reference(t - 0.0005)) / 0.001 / COUNTS_PER_RAD
             kp, kd = self.gains                                                # firmware: kp*e + kd*(v_ref - v_hat)
-            request = round((kp * error + kd * (v_ref - self.motion_v)) * 256)  # Q16 gains x rad -> Q24 N*m
+            request = round((kp * error + kd * (v_ref - self.motion_v)) * 256)  # Q15 gains x rad -> Q23 N*m
         else:
             request = 0
         return max(-limit, min(limit, request)), abs(request) > limit
@@ -656,8 +670,12 @@ class SimServo:
         dt = now - self.model_t
         if dt <= 0:
             return
+        if self.driver['options'] & 2:                                           # fast19: ticks checked while armed
+            self._driver_frac += dt * 2000.0
+            whole = int(self._driver_frac)
+            self.driver['checked'] += whole; self._driver_frac -= whole
         if self.tau_mode:
-            tau = self.tau_q24 / 16777216.0
+            tau = self.tau_q24 / TORQUE_Q
             if self.tau_mode == 2:
                 tau = math.copysign(max(0.0, abs(tau) - RAW_FRICTION), tau)
             v = max(-NO_LOAD_SPEED, min(NO_LOAD_SPEED, tau / VISCOUS))
@@ -721,6 +739,11 @@ class SimServo:
             used = len(self.id_log) + len(self.baud_log)
             return 0, struct.pack('<BBHHBB', 0xFF if logged is None else logged, source, used, ID_LOG_RECORDS - used,
                                   int(self._log_formatted()), self.log_wrp if self._fast18() else 0)
+        if (a, n) == (1156, 16) and self._fast19():                            # fast19+ driver options
+            d = self.driver
+            return 0, struct.pack('<4I', d['options'], d['checked'], d['lows'], d['run'] | d['run_max'] << 16)
+        if a == 1156 and self._fast19():
+            return 5, b''
         if (a, n) == (1148, 4) and self._has_settings_log():                   # fast18+ saved rate
             saved = self._saved_code()
             return 0, bytes([0xFF if saved is None else saved, RATE_CODES[self.boot_baud],
@@ -736,8 +759,8 @@ class SimServo:
         if (a, n) == (1088, 20):
             tm, to = motion_model(self.motion_pwm, self.supply_mv / 1000, self.motion_v, enabled=bool(self.enabled))
             cur = -self._current_ma() if self.motion_pwm < 0 else self._current_ma()
-            return 0, struct.pack('<iiiihh', round(self.position), round(self.motion_v * 65536), round(tm * 2 ** 24),
-                                  round(to * 2 ** 24), cur, self.motion_pwm)
+            return 0, struct.pack('<iiiihh', round(self.position), round(self.motion_v * 65536), round(tm * TORQUE_Q),
+                                  round(to * TORQUE_Q), cur, self.motion_pwm)
         if (a, n) in ((1080, 16), (1080, 24), (1080, 32), (1080, 48)) and not self._has_settings_log():
             # fast18: read 1080 is a logging-build read (a performance image does not know it)
             w = struct.pack('<12I', self.gap_us | (self.fast_start << 31), self.fast_sent, self.fast_abandoned, 0, self.irq_started, 14,
@@ -793,6 +816,12 @@ class SimServo:
             if len(data) != 8: return 5
             if data[:4] != b'SID1' or data[5:] != bytes(3) or data[4] in (253, 254): return 4
             return self._log_commit('id', data[4])
+        if a == 1156 and self._fast19():
+            if len(data) != 1: return 5
+            if data[0] & ~3: return 4
+            if self.enabled: return 7
+            self.driver = dict(options=data[0], checked=0, lows=0, run=0, run_max=0); self._driver_frac = 0.0
+            return 0
         if a == 1148 and self._has_settings_log():
             if len(data) != 8: return 5
             if (data[:4] != SAVE_BAUD_MAGIC or data[4] != SAVE_BAUD_KIND or data[6:] != bytes(2)

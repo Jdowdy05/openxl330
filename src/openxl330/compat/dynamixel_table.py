@@ -96,10 +96,10 @@ def bundled_releases():
 def check_release(bus, servo_id, info):
     """NotSupported unless the servo runs one of the bundled releases (exact pin match, Bus identity)."""
     if info.release not in bundled_releases():
-        from ..install import update_command
+        from ..servo import update_command_of
         raise NotSupported(f'ID {servo_id} runs {info.release or info.firmware}; openxl330.compat supports only the '
                            f'releases this openxl330 bundles ({", ".join(bundled_releases())}): update it with '
-                           f'`{update_command(bus.wire, servo_id)}`')
+                           f'`{update_command_of(bus.wire, info)}`')
 
 
 def register(name) -> Register:

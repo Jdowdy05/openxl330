@@ -49,10 +49,10 @@ the exact command to run next, which is also in the message and the receipt:
   * when recover() itself gets no answer from the loader: `openxl330 scan --port <port> --all-bauds`; the message
     adds the recover command to use instead if the servo was (or, after --loader-fresh, was not) power-cycled since
     the failed install, so the command that just failed is never offered again;
-  * once F8 was acknowledged (the servo runs the new firmware): `openxl330 update --port <port> --id <id>`, except
-    for the unexpected failures (loader, calibration or release ID not as they must be), whose message says to share
-    the receipt instead (`.recovery` None), and a servo that does not answer at that ID: `openxl330 scan --port
-    <port>` (it answers at its stock NV ID);
+  * once F8 was acknowledged (the servo runs the new firmware): `openxl330 update --port <port> --id <id>` (with
+    `--beta` for an XL330-M077), except for the unexpected failures (loader, calibration or release ID not as they
+    must be), whose message says to share the receipt instead (`.recovery` None), and a servo that does not answer at
+    that ID: `openxl330 scan --port <port>` (it answers at its stock NV ID);
   * before F9: None (nothing was installed).
 UntestedServo / UnsupportedServo are the servo-policy refusals (before F9). A KeyboardInterrupt (Ctrl-C) is
 re-raised as itself, not wrapped, so Ctrl-C still stops the program; it carries the same `.recovery`, `.step` and
@@ -192,9 +192,10 @@ def _attach_failed(wire, servo_id, loader_fresh):
     return scan, f' {first} Otherwise run `{scan}` to find it.'
 
 
-def update_command(wire, servo_id) -> str:
-    """The exact command that re-installs the firmware on a servo that runs it (after F8 was acknowledged)."""
-    return f'openxl330 update --port {_port_name(wire)} --id {servo_id}'
+def update_command(wire, servo_id, *, beta=False) -> str:
+    """The exact command that re-installs the firmware on a servo that runs it (after F8 was acknowledged). beta: the
+    servo is a beta model (the XL330-M077), which `update` refuses without --beta."""
+    return f'openxl330 update --port {_port_name(wire)} --id {servo_id}' + (' --beta' if beta else '')
 
 
 def _utc():
@@ -308,6 +309,7 @@ class _Run:
         self.servo_id, self.servo_dir = servo_id, None
         self.at = 'precheck'
         self.recovering = recovering              # recover(): the servo is in the loader from the start
+        self.model = None                         # the model number in the servo's own latest ping, once there is one
         self.loader_fresh = False                 # recover(loader_fresh=True): the attach starts with the prompt
         self.save()
 
@@ -488,6 +490,16 @@ def _sentence(e, note):
     return text + ('.' if note and not text.endswith(('.', '!', '?', ':')) else '') + note
 
 
+def _is_beta(run):
+    """Whether `update` needs --beta for this run's servo: by the model in the servo's own ping once there is one
+    (recover may have put the other model's image on it), else by the model that the image is built for."""
+    spec = models.by_number(run.model)
+    if spec is None:
+        name = run.receipt.get('release')
+        return name in images.RELEASES and images.bundled(name).beta
+    return spec.beta
+
+
 def _failed(run, wire, e):
     """Record `e` in the receipt; return the exception to raise instead of it, or None to re-raise `e` itself."""
     interrupted = not isinstance(e, Exception)
@@ -508,7 +520,7 @@ def _failed(run, wire, e):
     elif launched and unexpected:
         recovery, note = None, getattr(e, 'note', _UNEXPECTED)
     elif launched:
-        recovery, note = update_command(wire, run.servo_id), _LAUNCHED
+        recovery, note = update_command(wire, run.servo_id, beta=_is_beta(run)), _LAUNCHED
     else:
         recovery, recovery_note = _loader_recovery(wire, run.servo_id)
         note = recovery_note or _IN_LOADER
@@ -704,14 +716,15 @@ def _image_for(servo_id, spec, release):
                                f'({images.release_for(spec.number)}). Nothing was installed')
 
 
-def _stock_policy(stock_id, ident, allow_untested, allow_beta=False, release=None):
+def _stock_policy(wire, stock_id, ident, allow_untested, allow_beta=False, release=None):
     """The model and untested-servo policy (before F9). Returns None for a proven servo, else why it is untested. A
     beta model (allow_beta) counts as untested whatever its stock version: no stock version of it is proven."""
     model, version = ident['model'], ident['firmware']
     spec = models.require(model, allow_beta=allow_beta, what=f'ID {stock_id}')
     if version == FW231:
-        raise InstallError(f'ID {stock_id} already runs FW231: use update() (CLI: openxl330 update --id {stock_id}) '
-                           f'instead. Nothing was installed', step='identify')
+        raise InstallError(f'ID {stock_id} already runs FW231: use update() (CLI: '
+                           f'`{update_command(wire, stock_id, beta=spec.beta)}`) instead. Nothing was installed',
+                           step='identify')
     if release is not None:
         _image_for(stock_id, spec, release)
     if (model, version) in PROVEN_STOCK:
@@ -728,19 +741,21 @@ def _stock_policy(stock_id, ident, allow_untested, allow_beta=False, release=Non
 
 
 # ---------------------------------------------------------------- after F8
-def _wait_boot(wire, servo_id, attempts=20, gap=0.05):
-    """After F8 the application needs a moment (clock, sensors) before it answers."""
+def _wait_boot(wire, run, servo_id, attempts=20, gap=0.05):
+    """After F8 the application needs a moment (clock, sensors) before it answers. Returns its ping (run.model)."""
     last = None
     for _ in range(attempts):
         try:
-            return wire.ping(servo_id)
+            ident = wire.ping(servo_id)
+            run.model = ident['model']
+            return ident
         except NoReply as e:
             last = e
             wire.sleep(gap)
     scan = scan_command(wire)
     raise InstallError(f'no reply from ID {servo_id} after the launch. The firmware answers at the ID the servo had on '
                        f'its stock firmware (its NV journal ID). Find the servo with "{scan}", then re-install it with '
-                       f'"openxl330 update --port {_port_name(wire)} --id <that ID>".', step='verify',
+                       f'"{update_command(wire, "<that ID>", beta=_is_beta(run))}".', step='verify',
                        recovery=scan) from last
 
 
@@ -767,7 +782,7 @@ def _verify_installed(wire, run, pack, servo_id, release, loader_before=None, nv
     unexpected). The caller then writes the servo's records and calls _verified(). Returns the evidence:
     dict(loader, how, nvm, marker, devcfg, program_sha256)."""
     run.at = 'verify'
-    ident = _wait_boot(wire, servo_id)
+    ident = _wait_boot(wire, run, servo_id)
     run.step('launched', ping=ident)
     if ident['model'] != release.model or ident['firmware'] != release.version:
         raise InstallError(f'ID {servo_id} answers as model {ident["model"]} firmware {ident["firmware"]}, '
@@ -1018,7 +1033,7 @@ def _from_stock(wire, run, release, pack, stock_id, stock_baud, allow_untested, 
                        allow_beta=allow_beta)
     release, pack = _choose(release, ident['model'], variant, f'ID {stock_id}', allow_beta)
     run.receipt['variant'] = release.kind
-    untested = _stock_policy(stock_id, ident, allow_untested, allow_beta, release)
+    untested = _stock_policy(wire, stock_id, ident, allow_untested, allow_beta, release)
     run.receipt['untested'] = untested
     run.at = 'census_other_bauds'
     censuses, skipped = _census_bauds(wire, [b for b in census_bauds if b != stock_baud], stock_baud)
@@ -1241,8 +1256,9 @@ def _update(wire, run, release, pack, servo_id, allow_id_change, on_progress, al
     run.step('device_block', on_servo=before, nv_id=nv_id, id_log=log, saved_baud=saved)
     if logged and not keep_logged and not allow_id_change:
         raise InstallError(f'ID {servo_id} has that ID from set-id (its ID log), but {release.name} has no ID log '
-                           f'(release 17 and later have one), so after this update the servo would answer at its '
-                           f'stock ID {nv_id}. Either keep the firmware this servo runs now, or accept the move to ID '
+                           f'(the release 17 performance images and later have one), so after this update the servo '
+                           f'would answer at its stock ID {nv_id}. Either keep the firmware this servo runs now, or '
+                           f'accept the move to ID '
                            f'{nv_id} with allow_id_change=True (CLI: --allow-id-change). Nothing was installed',
                            step='identify')
     if nv_id != servo_id and not allow_id_change and not logged:
@@ -1298,7 +1314,7 @@ def _update(wire, run, release, pack, servo_id, allow_id_change, on_progress, al
     run.at = 'enter_loader'
     _upload(wire, run, lambda: wire.enter_loader(servo_id), pack, on_progress)
     if keep_logged:                                      # the log survives only if the loader kept its page
-        target = _booted_at(wire, [nv_id, servo_id])
+        target = _booted_at(wire, run, [nv_id, servo_id])
         run.servo_id = target
         run.receipt['servo_id'] = target
     seen = _verify_installed(wire, run, pack, target, release, loader_before, nvm_before)
@@ -1333,19 +1349,19 @@ def _id_log(wire, servo_id):
         return None
 
 
-def _booted_at(wire, ids, attempts=20, gap=0.05):
-    """After F8: the first of `ids` that answers (the firmware needs a moment before it does)."""
+def _booted_at(wire, run, ids, attempts=20, gap=0.05):
+    """After F8: the first of `ids` that answers (the firmware needs a moment before it does). Keeps run.model."""
     for _ in range(attempts):
         for servo_id in ids:
             try:
-                wire.ping(servo_id)
+                run.model = wire.ping(servo_id)['model']
                 return servo_id
             except NoReply:
                 pass
         wire.sleep(gap)
     scan = scan_command(wire)
     raise InstallError(f'no reply at ID {" or ".join(map(str, ids))} after the launch. Find the servo with "{scan}", '
-                       f'then re-install it with "openxl330 update --port {_port_name(wire)} --id <that ID>".',
+                       f'then re-install it with "{update_command(wire, "<that ID>", beta=_is_beta(run))}".',
                        step='verify', recovery=scan)
 
 
@@ -1485,10 +1501,12 @@ def _set_id_preflight(wire, servo_id, new_id):
         rid = None
     log = _id_log(wire, servo_id) if rid and rid['number'] >= 17 and rid['abi'] >= 5 else None
     if log is None:                                       # older, or a logging build (no room for the ID log)
+        spec = models.by_number(ident['model'])
+        command = update_command(wire, servo_id, beta=spec is not None and spec.beta)
         what = (f'release {rid["number"]} ({rid["variant"]})' if rid else 'an openxl330 release older than 12')
         raise NotSupported(f'ID {servo_id} runs {what}, which cannot change its ID over the bus (performance '
-                           f'images of release 17 and later can): update it with `{update_command(wire, servo_id)}`. Nothing '
-                           f'was sent')
+                           f'images of release 17 and later can): update it with `{command} --variant performance`. Nothing was '
+                           f'sent')
     if log.get('log_writable') is False:
         raise Refused(f'ID {servo_id} reports its settings-log page write-protected (option-byte WRP area '
                       f'{" and ".join(log["wrp_areas"])}), so it cannot store a new ID. Nothing was sent')
@@ -1515,8 +1533,8 @@ def _set_id_preflight(wire, servo_id, new_id):
 
 def _answers_at_other_bauds(wire, servo_id):
     """The rates (the seven FW231 rates, which include the stock ones) other than the host's where `servo_id` answers a
-    unicast ping; a rate the adapter refuses is skipped. The host goes back to its baud afterwards (unless the Wire
-    latched)."""
+    unicast ping; a rate the adapter refuses is skipped. The host goes back to its baud afterwards, also when a ping
+    fails and the Wire latches."""
     here, found = wire.port.baudrate, []
     try:
         for baud in (b for b in BAUD_RATES if b != here):
@@ -1529,9 +1547,13 @@ def _answers_at_other_bauds(wire, servo_id):
                 pass
             except Rejected:
                 found.append(baud)
-    finally:
-        if not wire.uncertain:
-            wire.set_baud(here)
+    except BaseException:
+        try:
+            wire.restore_baud(here)                       # this never hides the error
+        except Exception:
+            pass
+        raise
+    wire.set_baud(here)
     return found
 
 
@@ -1586,6 +1608,69 @@ def _failed_run(servo_id, receipt, root):
     return path, r
 
 
+def _calibration_of(receipt):
+    """The calibration fingerprint of the servo that the failed run was for, or None."""
+    return receipt.get('expected_fingerprint', receipt.get('fingerprint')) if receipt else None
+
+
+def _steps(receipt):
+    """The steps in a receipt: [] when the receipt does not hold a list of them (damaged, or edited by hand)."""
+    steps = receipt.get('steps')
+    return [step for step in steps if isinstance(step, dict)] if isinstance(steps, list) else []
+
+
+def _recovered_runs(path, receipt, root):
+    """(path, receipt), then the run it recovered (failed_run), then the one that run recovered, and so on: newest
+    first. Ends at the first link that is missing, unreadable or already seen. Reads files only."""
+    seen = set()
+    while isinstance(receipt, dict):
+        yield path, receipt
+        link = receipt.get('failed_run')
+        if not isinstance(link, str) or link in seen:
+            return
+        seen.add(link)
+        path = root / link
+        try:
+            receipt = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return
+
+
+def _release_to_recover(path, receipt, root):
+    """The name of the image recover() installs when none is given, from the failed run's receipt at `path` (both None:
+    no receipt).
+
+    The failed run's own release, while it is bundled. After an openxl330 upgrade it is not: then the bundled image for
+    the same servo model and variant (images.release_for). The receipt names the model in `model` (a first install) and
+    the variant in `variant` (a first install or an update). Its release name says both: every release is called
+    fw231-comp2-fast<N>[-m077][-log], and an install or update takes only an image built for the servo's model. A
+    recover cannot ask a servo in the loader for its model, so its receipt holds only the name of the image it took;
+    the run it recovered therefore decides the model. DEFAULT_RELEASE when the receipt names neither. A `model` without
+    an image (a receipt edited by hand, or damaged) is refused with the receipt's path: InstallError, step 'receipt'."""
+    receipt = receipt or {}
+    if receipt.get('release') in images.RELEASES:
+        return receipt['release']
+    model = variant = named_by = None
+    for where, r in _recovered_runs(path, receipt, root):  # newest first: the oldest model and the newest variant win
+        name = r.get('release')
+        name = name if isinstance(name, str) and name.startswith('fw231-') else None
+        if type(r.get('model')) is int:
+            model, named_by = r['model'], where
+        elif name:
+            model = (models.M077 if '-m077' in name else models.M288).number
+        if variant is None and r.get('variant') in images.VARIANTS:
+            variant = r['variant']
+        elif variant is None and name:
+            variant = 'logging' if name.endswith('-log') else 'performance'
+    if model is None and variant is None:
+        return DEFAULT_RELEASE
+    if model is not None and models.by_number(model) is None:
+        raise InstallError(f'the receipt {named_by} names servo model {model}, and openxl330 has no image for that '
+                           f'model. Nothing was sent. Choose the image yourself with release= (CLI: --release): one of '
+                           f'{", ".join(images.RELEASES)}', step='receipt')
+    return images.release_for(SUPPORTED_MODEL if model is None else model, variant or 'performance')
+
+
 def recover(wire, *, servo_id: int, receipt: Path | None = None, release: str | Release | None = None,
             records: Path | None = None, loader_fresh: bool = False, on_progress=None, on_phase=None) -> dict:
     """Finish an install on the one servo left in the retained loader (failed FA check, interrupted upload, a servo
@@ -1595,47 +1680,180 @@ def recover(wire, *, servo_id: int, receipt: Path | None = None, release: str | 
     failed run named). loader_fresh=False: the loader's '#'/CR prompt already happened in this power cycle (an install
     failed mid-way on this power-up), so only F1 is sent. loader_fresh=True: the servo was power-cycled into the
     loader, which waits for '#'. receipt: the failed run's receipt.json (or its folder), recorded as failed_run;
-    without it, the newest run for servo_id under the records is recorded when it left the servo in the loader. No
-    census here: the servo is already in the loader, where a ping is unproven. The servo is identified only after the
-    launch (its calibration fingerprint). A calibration page that differs from the servo's record is refused as
-    unexpected (the NV journal half may differ: the stock settings change on a trip back to stock firmware, and the
-    new copy is kept beside the record); a loader CRC-32 that differs from its last recorded install is a warning
-    (receipt['warnings']), as on every install. `completed` is True only when the servo's records hold both its calibration (nvm.bin), which
-    matches, and its loader history; otherwise the servo is installed but its receipt says the preservation is
-    unverified. When nothing answers the loader, the advice says what to run instead (`--loader-fresh` if the servo was
-    power-cycled since the failed install, else a scan at every baud). on_progress(done_bytes, total_bytes) after every
-    upload packet. The image: `release` when given, else the failed run's release when it is bundled, else the
-    default (fw231-comp2-fast18). on_phase as in from_stock."""
+    without it, the newest run for servo_id under the records is recorded when it left the servo in the loader and no
+    later run reached the same servo (a run files a servo under the ID it ends at, so an older failed run can still be
+    the newest one for its stock ID; nothing is taken from it then). No census here: the servo is already in the
+    loader, where a ping is unproven. The servo is identified only after the launch (its calibration fingerprint). A
+    calibration page that differs from the servo's record is refused as unexpected (the NV journal half may differ: the
+    stock settings change on a trip back to stock firmware, and the new copy is kept beside the record); a loader
+    CRC-32 that differs from its last recorded install is a warning (receipt['warnings']), as on every install.
+    `completed` is True only when the servo's records hold both its
+    calibration (nvm.bin), which matches, and its loader history; otherwise the servo is installed but its receipt says
+    the preservation is unverified. When nothing answers the loader, the advice says what to run instead
+    (`--loader-fresh` if the servo was power-cycled since the failed install, else a scan at every baud).
+    on_progress(done_bytes, total_bytes) after every upload packet.
+    The image: `release` when given, else the failed run's release when it is bundled. When it is not
+    (openxl330 was upgraded after the failed run), the bundled image for the servo model and variant that the failed
+    run's receipt names, so an XL330-M077 gets an XL330-M077 image and a logging servo a logging one. The default
+    (fw231-comp2-fast19) only when there is no such receipt or it names neither. on_phase as in from_stock.
+    A saved start-up rate that the failed update cleared is not saved again: receipt['saved_baud_lost'] holds it, and
+    the receipt's warnings say so.
+    An ID from set-id that the failed update recorded is kept: the servo is looked for at servo_id and at that ID, and
+    the ID is written again if the install erased it. Only when the records prove that it is still this servo's ID (the
+    calibration matches the failed run's, and the records hold no later run that reached the servo) and no other servo
+    answers at it, at any rate this adapter runs. A servo that loses its ID (another servo has it now, or the image is
+    a logging one, which has no ID log) stays at servo_id: receipt['logged_id_lost'] holds the ID, and a warning says
+    what to run."""
     _check_id(servo_id, 'servo_id')
     _check_bool(loader_fresh, 'loader_fresh')
     _check_progress(on_progress)
     _check_progress(on_phase, 'on_phase')
     root = _path(records, 'records') if records is not None else records_root()
     failed, failed_receipt = _failed_run(servo_id, receipt, root)
-    if release is None:
-        named = (failed_receipt or {}).get('release')
-        release = named if named in images.RELEASES else DEFAULT_RELEASE
-    release = _release(release)
+    if receipt is None and failed and _ran_since(failed_receipt, _calibration_of(failed_receipt), root):
+        failed = failed_receipt = None                   # that servo ran since: the old run says nothing about it now
+    release = _release(_release_to_recover(failed, failed_receipt, root) if release is None else release)
     pack = release.packaged()
     run = _start(records, f'recover-id{servo_id}', servo_id, recovering=True, on_phase=on_phase)
     run.loader_fresh = loader_fresh
-    fingerprint = (failed_receipt.get('expected_fingerprint', failed_receipt.get('fingerprint'))
-                   if failed_receipt else None)
-    logged = _logged_id_of(failed_receipt)
+    fingerprint = _calibration_of(failed_receipt)
+    logged = _logged_id_of(failed, failed_receipt, fingerprint, root)
+    cleared = _cleared_rate_of(failed, failed_receipt, root)
     return _execute(wire, run, lambda: _recover(wire, run, release, pack, servo_id, failed, fingerprint, loader_fresh,
-                                                on_progress, logged))
+                                                on_progress, logged, cleared))
 
 
-def _logged_id_of(receipt):
-    """The set-id ID the failed update's servo had (its device_block step's ID log), or None."""
-    for step in (receipt or {}).get('steps', ()):
-        log = step.get('id_log') if isinstance(step, dict) and step.get('step') == 'device_block' else None
-        if isinstance(log, dict) and log.get('source') == 'log' and type(log.get('log_id')) is int:
+def _logged_id_of(path, receipt, fingerprint, root):
+    """The set-id ID that the failed update's servo had (its device_block step's ID log), or None. The receipt of a
+    recover that failed as well has no such step: the run it recovered decides. None too when the records do not prove
+    that this is still the servo's ID: the update's receipt must hold the calibration `fingerprint` that _recover
+    compares with the servo's before it writes the ID, and no later run may have reached the same servo."""
+    for _, r in _recovered_runs(path, receipt, root):
+        for step in _steps(r):
+            if step.get('step') != 'device_block':
+                continue
+            log = step.get('id_log')
+            if not isinstance(log, dict) or log.get('source') != 'log' or type(log.get('log_id')) is not int:
+                return None
+            same_servo = isinstance(fingerprint, str) and r.get('fingerprint') == fingerprint
+            if not same_servo or not isinstance(r.get('run_dir'), str) or _ran_since(r, fingerprint, root):
+                return None
             return log['log_id']
     return None
 
 
-def _recover(wire, run, release, pack, servo_id, failed, fingerprint, loader_fresh, on_progress, logged=None):
+def _ran_since(receipt, fingerprint, root):
+    """Whether the records name a later run than `receipt`'s that reached the servo with this calibration
+    `fingerprint`: in a receipt or in the servo's history. Its ID, image and saved rate may have changed then. A
+    recover that failed in the loader is not one: it never read the calibration. False when the receipt lacks its run
+    folder or the fingerprint is unknown. Reads files only."""
+    run = receipt.get('run_dir')                         # not the receipt's path: it may be a copy
+    if not isinstance(run, str) or not isinstance(fingerprint, str):
+        return False
+    run = Path(run).name                                 # names start with UTC
+    for path in (root / '_runs').glob('*/receipt.json'):
+        if path.parent.name <= run:
+            continue
+        try:
+            r = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue                                     # the servo's history below still names the run
+        if isinstance(r, dict) and r.get('fingerprint') == fingerprint:
+            return True
+    try:
+        history = (root / fingerprint / 'history.jsonl').read_text(encoding='utf-8').splitlines()
+    except (OSError, ValueError):
+        return False
+    for line in history:
+        try:
+            name = Path(json.loads(line)['run']).name
+        except (ValueError, KeyError, TypeError):
+            continue
+        if name > run:
+            return True
+    return False
+
+
+def _cleared_rate_of(path, receipt, root):
+    """The saved start-up rate that the failed update cleared before F9 (its saved_baud_cleared step), or None. The
+    receipt of a recover that failed as well has no such step: the run it recovered decides. None for 1 Mbaud, where a
+    servo starts without a saved rate too."""
+    for _, r in _recovered_runs(path, receipt, root):
+        for step in _steps(r):
+            if step.get('step') == 'saved_baud_cleared' and step.get('saved') in BAUD_RATES:
+                return step['saved'] if step['saved'] != APP_BAUD else None
+    return None
+
+
+def _report_lost_rate(wire, run, servo_id, release, cleared):
+    """recover() does not save the rate again that the failed update cleared: say so, unless the servo holds it. A lost
+    reply to that question does not fail the recover: the rate may be lost then, and the warning says so."""
+    starts = ', so the servo starts at 1 Mbaud'
+    if release.save_baud:
+        try:
+            if _saved_rate(wire, servo_id, release.release_id['abi']) == cleared:
+                return
+        except NoReply:
+            starts = '. The servo did not answer when it was asked for its saved rate, so it may start at 1 Mbaud'
+    run.receipt['saved_baud_lost'] = cleared
+    lost = f'ID {servo_id} had {rate_text(cleared)} saved as its start-up rate; the update that failed cleared it'
+    if release.save_baud:
+        lost += (f'{starts}. Save it again: `openxl330 set-baud --port {_port_name(wire)} --to '
+                 f'{cleared} --save` (every servo on the bus moves), or move this servo alone in Python '
+                 f'(Servo.save_baud)')
+    else:
+        lost += f' and {release.name} has no settings log, so the servo starts at 1 Mbaud'
+    run.receipt['warnings'].append(lost)
+
+
+def _is_another_servo(wire, servo_id, fingerprint):
+    """Whether the servo at `servo_id` is not the one with the calibration `fingerprint`: it has another calibration, or
+    does not report it (stock firmware, an error reply). False when it does not answer: the verification that follows
+    says so."""
+    try:
+        return (wire.ping(servo_id)['firmware'] != FW231
+                or _sha256(wire.flash_read(servo_id, NVM_ADDR, CALIBRATION_BYTES))[:16] != fingerprint)
+    except Rejected:
+        return True
+    except NoReply:
+        return False
+
+
+def _give_back_id(wire, run, at, logged):
+    """recover(): the install erased the ID log, so the servo answers at its stock ID `at`. Log `logged` again, unless
+    another servo got that ID in the meantime: it is looked for at the host's rate and at the others, as set_id does.
+    Then the servo stays at `at`, and a warning says how to give it a free ID. Returns the ID the servo answers at."""
+    run.at = 'reapply_id'
+    port = _port_name(wire)
+    try:
+        try:
+            wire.ping(logged)
+            rates = [wire.port.baudrate]
+        except Rejected:
+            rates = [wire.port.baudrate]
+        except NoReply:
+            rates = []
+        rates += _answers_at_other_bauds(wire, logged)
+    except Error as e:
+        run.receipt['logged_id_lost'] = logged
+        raise InstallError(f'the firmware is installed and runs, but the check whether another servo uses ID {logged} '
+                           f'did not finish ({e}). Set-id had given this servo that ID; it stays at its stock ID {at}. '
+                           f'Once the bus is in order, give it its ID back with '
+                           f'`openxl330 set-id --port {port} --id {at} --new-id {logged}`, which checks again',
+                           step='reapply_id') from e
+    if not rates:
+        return _reapply_id(wire, run, at, logged)
+    run.receipt['logged_id_lost'] = logged
+    run.receipt['warnings'].append(
+        f'ID {logged} (given by set-id) was not given back to this servo: another servo answers at ID {logged} now '
+        f'(at {" and ".join(map(rate_text, rates))}). This servo answers at its stock ID {at}. To give it a free ID, '
+        f'run `openxl330 set-id --port {port} --id {at} --new-id <free ID>`; '
+        f'`openxl330 scan --port {port} --all-bauds` lists the IDs in use')
+    return at
+
+
+def _recover(wire, run, release, pack, servo_id, failed, fingerprint, loader_fresh, on_progress, logged=None,
+             cleared=None):
     run.at = 'attach'
     run.receipt.update(servo_id=servo_id, **_program_fields(release, pack),
                        failed_run=run.records.relative(failed) if failed else None)
@@ -1653,25 +1871,31 @@ def _recover(wire, run, release, pack, servo_id, failed, fingerprint, loader_fre
     _upload(wire, run, attach, pack, on_progress)
     target = servo_id
     if logged is not None and logged != servo_id:        # its ID came from set-id: the log may have survived
-        target = _booted_at(wire, [servo_id, logged])
+        target = _booted_at(wire, run, [servo_id, logged])
+        if target == logged and _is_another_servo(wire, logged, fingerprint):
+            target = _booted_at(wire, run, [servo_id])   # another servo got that ID, and this one was still starting
         run.servo_id = target
         run.receipt['servo_id'] = target
     seen = _verify_installed(wire, run, pack, target, release)
     loader, how, nvm = seen['loader'], seen['how'], seen['nvm']
+    actual_fingerprint = _sha256(nvm[:4096])[:16]
+    if fingerprint is not None and fingerprint != actual_fingerprint:   # before the ID: it belongs to one servo only
+        run.at = 'records'
+        raise _unexpected("the recovered servo's calibration fingerprint differs from the failed run's "
+                          "calibration fingerprint", 'records')
     if logged is not None and target != logged:
         if release.set_id:
-            target = _reapply_id(wire, run, target, logged)
+            target = _give_back_id(wire, run, target, logged)
         else:
             run.receipt['logged_id_lost'] = logged
             run.receipt['warnings'].append(
                 f'ID {logged} (given by set-id) was lost: {release.name} has no ID log, so the servo now answers at '
-                f'its stock ID {target}. Give it its ID back with set-id after installing a release that has an ID '
-                f'log (release 17 and later)')
+                f'its stock ID {target}. To give it its ID back, install a performance image '
+                f'(`{update_command(wire, target, beta=_is_beta(run))} --variant performance`), then run '
+                f'`openxl330 set-id --port {_port_name(wire)} --id {target} --new-id {logged}`')
+    if cleared is not None:
+        _report_lost_rate(wire, run, target, release, cleared)
     run.at = 'records'
-    actual_fingerprint = _sha256(nvm[:4096])[:16]
-    if fingerprint is not None and fingerprint != actual_fingerprint:
-        raise _unexpected("the recovered servo's calibration fingerprint differs from the failed run's "
-                          "calibration fingerprint", 'records')
     nvm_record = run.records.root / actual_fingerprint / 'nvm.bin'
     known_nvm = nvm_record.exists()
     # The calibration page must match; the NV journal half holds the stock settings, which a trip back to stock

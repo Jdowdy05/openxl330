@@ -28,10 +28,10 @@ from .group import Group
 from .install import update_command
 from .registers import (BAUD, BAUD_RATES, BUSDIAG, SET_ID, SETTINGS_READ, DEVBLOCK, FW231_MARKER, LAST_RESET, MARKER,
                         MIN_ABI, RELEASE_ID, decode_release_id, parse_devcfg, rate_text)
-from .servo import Servo, ids_text, save_preflight, save_rate
+from .servo import Servo, ids_text, save_preflight, save_rate, update_command_of
 from .wire import APP_BAUD, PING_REPLY_BYTES, PING_SLOT_S, SYNC_WRITE_SETTLE_S, Wire, WireLog
 
-MAX_ABI = 6                                     # the newest register map this version knows (fast18)
+MAX_ABI = 7                                     # the newest register map this version knows (fast19)
 FW231 = 231
 MODEL_NAMES = {**{m.number: m.name for m in models.MODELS.values()}, 1060: 'XL430-W250'}
 BUS_BAUDS = (1_000_000, 2_000_000, 3_000_000)   # the rates every FW231 release takes (release 18+: BAUD_RATES)
@@ -49,7 +49,8 @@ class ServoInfo:
     'torque_command' (release 16+ / ABI 4: Servo.set_torque), 'set_id' (release 17+ with ABI 5: Servo.set_id), 'daq'
     (a logging image: Servo.daq, Servo.daq_drain), 'seven_rates' (release 18+ with ABI 6: 9600, 57600, 115200 and
     4 Mbaud besides 1, 2 and 3 Mbaud), 'saved_baud' (release 18+ performance images: a saved start-up rate,
-    Bus.set_baud(save=True), Servo.save_baud, Servo.baud_settings); release:
+    Bus.set_baud(save=True), Servo.save_baud, Servo.baud_settings), 'driver_options' (release 19+ with ABI 7: the
+    brake and driver-fault options of Servo.set_driver_options, and the 'driver' fault); release:
     a bundled release's name, 'FW231 release N', 'FW231 (release 11)', 'FW231 (release 10 or older)', or None
     (not FW231); label: the device block's label (normally ''); baud: where it
     answered. abi: reported register-map version when the openxl330 marker and ABI header were readable. beta: a model
@@ -75,10 +76,11 @@ def _model_name(model):
     return MODEL_NAMES.get(model, f'model {model}')
 
 
-def _model_mismatch(servo_id, spec, rid):
+def _model_mismatch(servo_id, spec, rid, command):
     """Why a FW231 image may not drive this model (None when it may): each variant is built for one model
     (models.for_variant), and a variant this version does not know is refused, not assumed to be either. The images'
-    torque constants differ by the gear ratio (about 3.7x), and an M288 compensation over-compensates an M077."""
+    torque constants differ by the gear ratio (about 3.7x), and an M288 compensation over-compensates an M077.
+    command: the `openxl330 update` command for this servo."""
     built = models.for_variant(rid['variant'])
     if built is None:
         return (f"ID {servo_id} runs a firmware variant this openxl330 does not know ({rid['variant']}): upgrade "
@@ -87,9 +89,10 @@ def _model_mismatch(servo_id, spec, rid):
         return None
     if spec is models.M077:
         return (f"ID {servo_id} is an XL330-M077 running an image built for the XL330-M288 (variant {rid['variant']}): "
-                f'its torque constants are about 3.7x off. Install the XL330-M077 beta image before commanding it')
+                f'its torque constants are about 3.7x off. Install the XL330-M077 beta image with `{command}` before '
+                f'commanding it')
     return (f"ID {servo_id} runs the {rid['variant']} image (built for the {built.name}) but reports an {spec.name}: "
-            f'install the {spec.name} release (openxl330 update --id {servo_id}) before commanding it')
+            f'install the {spec.name} release with `{command}` before commanding it')
 
 
 def _check_id(servo_id):
@@ -388,7 +391,7 @@ class Bus:
             return (ServoInfo(servo_id, model, 'FW231', False, baud=baud),
                     f'ID {servo_id} rejected the ABI header read, so its firmware layout cannot be verified')
         abi = raw[3]    # ABI selector in the first word; decode no other fields until the layout is known.
-        command = update_command(self._wire, servo_id)
+        command = update_command(self._wire, servo_id, beta=spec.beta)
         if abi < MIN_ABI:
             info = ServoInfo(servo_id, model, 'FW231', False, baud=baud, abi=abi)
             return info, (f'ID {servo_id} runs FW231 with ABI {abi}, older than this openxl330 supports (ABI '
@@ -406,7 +409,7 @@ class Bus:
                 return (ServoInfo(servo_id, model, 'FW231', False, baud=baud, abi=abi),
                         f"ID {servo_id} ABI fields disagree (bus diagnostics {abi}, release ID {rid['abi']}). "
                         f'Check the running firmware before commanding this servo')
-            mismatch = _model_mismatch(servo_id, spec, rid)
+            mismatch = _model_mismatch(servo_id, spec, rid, command)
             if mismatch:
                 return ServoInfo(servo_id, model, 'FW231', False, baud=baud, abi=abi), mismatch
             features.add('release_id')
@@ -420,6 +423,8 @@ class Bus:
                 features.add('seven_rates')
                 if self._optional(servo_id, SETTINGS_READ) is not None:
                     features.add('saved_baud')           # the logging builds have no settings log (read 1148: 4)
+            if rid['number'] >= 19 and abi >= 7:
+                features.add('driver_options')           # register 1156, fault 'driver'
             if rid['variant'].endswith('-log'):
                 features.add('daq')                      # the logging images: DAQ ring (read 1536, write 840)
             release = _release_name(rid)
@@ -540,8 +545,8 @@ class Bus:
         if older:
             raise NotSupported(f'baud change refused before writing: {ids_text(older)} run{"s" if len(older) == 1 else ""} '
                                f'a release that switches between 1, 2 and 3 Mbaud only (release 18 and later also run '
-                               f'at {_baud_text(bps)}): update with `{update_command(wire, older[0])}`. Nothing was '
-                               f'written')
+                               f'at {_baud_text(bps)}): update with '
+                               f'`{update_command_of(wire, source[older[0]])}`. Nothing was written')
         to_save = [i for i in expected if i in source] if save else []
         if to_save:
             save_preflight(wire, source, to_save)

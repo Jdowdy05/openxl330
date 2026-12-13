@@ -275,6 +275,34 @@ def test_interrupt_has_exit_130_and_recovery(run_cli, monkeypatch):
     assert err.count("openxl330 recover --port SIM --id 1") == 1
 
 
+def test_recover_help_says_which_image_it_installs(run_cli):
+    code, out, err = run_cli("recover", "--help")
+    text = " ".join(out.split())
+    assert code == 0 and not err and "--release" in text
+    assert "by default the failed run's record decides" in text
+    assert "without a record it is the XL330-M288 performance image" in text
+    assert "name the release for an XL330-M077 or a logging servo" in text
+    assert "--beta" not in text                          # naming the image is the acceptance
+
+
+def test_recover_takes_only_a_bundled_release(run_cli):
+    code, out, err = run_cli("recover", "--id", "1", "--release", "fw231-comp2-fast18")
+    assert code == 2 and not out and "invalid choice" in err
+    assert all(name in err for name in images.release_names())
+
+
+def test_recover_passes_the_release_on(run_cli, monkeypatch):
+    seen = []
+
+    def recover(wire, **kwargs):
+        seen.append(kwargs["release"])
+        raise InstallError("stop", step="attach")
+    monkeypatch.setattr(install, "recover", recover)
+    for args in ((), ("--release", "fw231-comp2-fast19-log")):
+        assert run_cli("recover", "--id", "1", *args)[0] == 1
+    assert seen == [None, "fw231-comp2-fast19-log"]
+
+
 def test_recover_without_previous_records_warns(run_cli, monkeypatch, tmp_path):
     use_sim(monkeypatch, SimServo(1, mode="loader"), baud=57_600)
     failed = tmp_path / "previous-receipt.json"
@@ -342,7 +370,7 @@ def test_status_offers_the_bundled_update_for_fast15(run_cli, monkeypatch):
 
 def test_status_reports_discovery_only_for_unknown_abi(run_cli, monkeypatch):
     compatible, unknown = app_servo(1), app_servo(2)
-    unknown.release_id = dict(unknown.release_id, abi=7)                       # newer than MAX_ABI (6)
+    unknown.release_id = dict(unknown.release_id, abi=8)                       # newer than MAX_ABI (7)
     read = unknown.read
     attempted = []
 
@@ -356,7 +384,7 @@ def test_status_reports_discovery_only_for_unknown_abi(run_cli, monkeypatch):
     assert code == 0 and not err
     first, second = json.loads(out)
     assert first["id"] == 1 and first["supported"] and first["enabled"] is False
-    assert second["id"] == 2 and second["abi"] == 7 and not second["supported"]
+    assert second["id"] == 2 and second["abi"] == 8 and not second["supported"]
     assert second["enabled"] is None and second["faults"] is None
     assert attempted == [registers.MARKER, registers.BUSDIAG]
 
@@ -634,7 +662,7 @@ def test_install_beta_flag_reaches_the_policy(run_cli, monkeypatch):
     code, out, err = run_cli("install", "--stock-id", "1")
     assert code == 1 and "--beta" in err and factory.mode == "stock"
     code, out, err = run_cli("install", "--stock-id", "1", "--beta", "--json")
-    assert code == 0 and json.loads(out)["release"] == "fw231-comp2-fast18-m077" and factory.mode == "app"
+    assert code == 0 and json.loads(out)["release"] == "fw231-comp2-fast19-m077" and factory.mode == "app"
 
 
 def test_update_beta_flag_is_recorded(run_cli):
@@ -653,6 +681,21 @@ def test_set_baud_takes_the_seven_rates_and_saves(run_cli, monkeypatch):
                                    unsaved={})
     assert a.baud_log == b.baud_log == [1] and a.baud == 57_600
     assert "start at 57600 baud after a power cycle" in err and "200 ms" in err
+
+
+def test_set_baud_messages_say_id_for_one_servo(run_cli, monkeypatch):
+    a = app_servo(2)
+    use_sim(monkeypatch, a)
+    code, out, err = run_cli("set-baud", "--to", "57600", "--save")
+    assert code == 0 and "note: ID 2 starts at 57600 baud after a power cycle" in err and "IDs" not in err
+
+    b = app_servo(2)
+    real = b.write                                       # it never follows the switch
+    b.write = lambda address, data, broadcast=False: 0 if address == registers.BAUD else real(address, data, broadcast)
+    use_sim(monkeypatch, b)
+    code, out, err = run_cli("set-baud", "--to", "57600")
+    assert code == 1 and not out and b.baud == 1_000_000
+    assert "Baud 57600 unconfirmed for ID 2 (confirmed: -)" in err and "IDs 2" not in err
 
 
 def test_set_baud_without_save_names_the_start_up_rate(run_cli, monkeypatch):
@@ -689,3 +732,12 @@ def test_save_baud_refused_while_enabled_names_the_off_command(run_cli, monkeypa
     use_sim(monkeypatch, a)
     code, out, err = run_cli("save-baud", "--ids", "1")
     assert code == 1 and "`openxl330 off --port SIM --ids 1`" in err and a.baud_log == []
+
+
+def test_save_baud_note_says_id_for_one_servo_and_ids_for_several(run_cli, monkeypatch):
+    a = app_servo(2)
+    use_sim(monkeypatch, a)
+    code, out, err = run_cli("save-baud", "--ids", "2", "--clear", "--json")
+    assert code == 0, err
+    assert "note: ID 2 starts at" in err and "IDs 2" not in err
+

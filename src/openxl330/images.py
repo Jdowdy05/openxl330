@@ -38,10 +38,10 @@ PROGRAM_LIMIT = 0x0800E000          # first byte of the servo's own calibration/
 PROGRAM_MAX = PROGRAM_LIMIT - PROGRAM_BASE
 
 # Newest first. The first entry is the default.
-# fast18 (release 18, ABI 6) for the XL330-M288 and, as a beta, the XL330-M077, each as a performance image (the
+# fast19 (release 19, ABI 7) for the XL330-M288 and, as a beta, the XL330-M077, each as a performance image (the
 # default; the settings log: ID and saved start-up rate) and a logging image (the DAQ drain and extra counters; no
 # settings log). release_for() picks one.
-RELEASES = ("fw231-comp2-fast18", "fw231-comp2-fast18-log", "fw231-comp2-fast18-m077", "fw231-comp2-fast18-m077-log")
+RELEASES = ("fw231-comp2-fast19", "fw231-comp2-fast19-log", "fw231-comp2-fast19-m077", "fw231-comp2-fast19-m077-log")
 DEFAULT_RELEASE = RELEASES[0]
 VARIANTS = ("performance", "logging")
 

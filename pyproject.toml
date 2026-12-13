@@ -39,6 +39,8 @@ Changelog = "https://github.com/Jdowdy05/openxl330/blob/main/CHANGELOG.md"
 dev = ["pytest>=8", "build", "hatchling>=1.27"]
 # openxl330.compat.lerobot: LeRobot 0.7+ with its rustypot motor definitions (openxl330.compat itself needs nothing).
 lerobot = ["lerobot[serial-motors]>=0.7,<0.8"]
+# The desktop app (Qt); plain `pip install openxl330` stays without it.
+studio = ["openxl-studio>=0.1.0"]
 
 [project.scripts]
 openxl330 = "openxl330.cli:main"
@@ -58,6 +60,12 @@ include = [
 [tool.hatch.build.targets.sdist]
 include = [
     "/.github/workflows/ci.yml",
+    "/actuator-model/*.md",
+    "/actuator-model/*.json",
+    "/actuator-model/mujoco/*.xml",
+    "/actuator-model/mujoco/*.py",
+    "/actuator-model/reference/*.py",
+    "/actuator-model/reference/*.json",
     "/.gitattributes",
     "/assets/banner.png",
     "/CHANGELOG.md",

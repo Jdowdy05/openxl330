@@ -1,9 +1,11 @@
 # Experimental: flash-all and uninstall
 
 > **Experimental.** Both directions have run on real servos (macOS, November and December 2026):
-> - `openxl330 experimental flash-all` has installed six-servo arms from stock twice: from V52 at 2 Mbaud on a U2D2, and from V53 at 1 Mbaud on a BusLinker.
+> - `openxl330 experimental flash-all` has installed six-servo arms from stock twice: from V52 at 2 Mbaud on a U2D2 (release 16), and from V53 at 1 Mbaud on a BusLinker (release 17).
 > - The route back to stock (`uninstall`, Dynamixel Wizard's Firmware Recovery without a power cycle, then `uninstall-restore`) has run on the same six servos, each one converted with the other five on the bus.
 > - With release 18 (openxl330 0.3.0, on a U2D2), one servo of that arm went to stock V53 and back with the other five connected. In between it ran at 1 Mbaud as a stock servo next to five openxl330 servos (torque off).
+>
+> Neither direction has run yet with release 19 (bundled in 0.4.0); the runs above used releases 16 to 18.
 >
 > Read the limits below before using them, and please share receipts and reports.
 
@@ -33,12 +35,12 @@ openxl330 experimental flash-all --port /dev/ttyUSB0
    - an openxl330 servo runs at 57600 (a saved start-up rate). No openxl330 servo was tested as a bystander to a loader session, and `--allow-untested` does not cover it: clear its saved rate (`openxl330 save-baud --baud 57600 --ids N --clear`) and power-cycle it, or unplug it.
 
    Every problem is listed at once.
-3. **Plan.** The plan is shown and you confirm once. `--yes` skips the question, and outside a terminal `--yes` is required. Servos already on openxl330 firmware are skipped, at whatever rate they run (a saved start-up rate is kept), and the final scan expects them there.
+3. **Plan.** The plan is shown and you confirm once. `--yes` skips the question, and outside a terminal `--yes` is required. Servos already on openxl330 firmware are skipped, at whatever rate they run (a saved start-up rate is kept), and the final scan expects them there. flash-all does not check which release they run, and they may be older than the bundled one. A note at the end names the commands that show their release and update them.
 4. **Installs.** The stock servos are installed one at a time in ID order. Each install runs the same steps and checks as `openxl330 install`, with one difference: other stock XL330-M288 servos may stay on the bus, also at 57600 baud. Each of them has its control table bytes 0..119 read before the install and again after it. Its stock settings (0..63) and torque enable (64) must be unchanged. Other RAM differences, such as a hardware error status bit, are reported as warnings.
 5. **Stops.** The first failed install stops the run. Its message names the servo, the IDs installed before it, the IDs not started, and the install's own recovery command. A stock servo whose control table changed also stops the run.
 6. **Final check.** A final scan checks that every installed servo answers at 1 Mbaud on openxl330 firmware.
 
-A stock servo at 9600 or 4 Mbaud is not seen by the scan.
+A stock servo at 4.5 Mbaud is not seen by the scan.
 
 ## Go back to stock firmware
 
@@ -52,7 +54,7 @@ What the bench showed:
 - **The loader entry only reaches its target.** It is addressed to one ID, so the other servos stay in their applications.
 - **Firmware Recovery works without a power cycle.** Wizard picked up a servo waiting in its loader three times, each time with the other servo on the bus. An openxl330 servo on the bus at 1 Mbaud only counted framing errors, and a stock servo at 57600 was unchanged.
 - **Recovery leaves the calibration alone.** After it, the factory calibration page was byte-identical to the first-install backup. Stock position readings matched openxl330's.
-- **Six servos, both directions.** All six servos of one arm went back to stock V53, one at a time, with the other five connected: openxl330 servos and already-converted stock servos, all at 1 Mbaud. `uninstall-restore` wrote back each ID and 1 Mbaud, and each servo's stock position reading matched what openxl330 had read. flash-all then reinstalled all six in 96 s.
+- **Six servos, both directions.** All six servos of one arm went back to stock V53, one at a time, with the other five connected: openxl330 servos and already-converted stock servos, all at 1 Mbaud. `uninstall-restore` wrote back each ID and 1 Mbaud, and each servo's stock position reading matched what openxl330 had read. flash-all (release 17) then reinstalled all six in 96 s.
 - **One stock bystander warning.** During the six-servo flash-all above, a stock V53 servo waiting at 1 Mbaud with torque OFF read a different RAM byte 116 (the low byte of Goal Position) after two other servos' installs. flash-all reports it as a warning: `RAM byte(s) [116] read differently after the install`. It is RAM only and the servo's EEPROM was unchanged. That servo was installed next. If a stock servo stays on stock after a flash-all, set its Goal Position before you enable its torque.
 - **Release 18, one servo with five bystanders** (U2D2). `uninstall`, Wizard's recovery and `uninstall-restore --stock-baud 1000000` put one servo back on stock V53 at its ID and 1 Mbaud, next to five openxl330 servos at the same rate.
   - Reads and writes reached both kinds of servo with torque off.

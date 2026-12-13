@@ -26,7 +26,7 @@ bool joint_plan_pwm(int64_t u,uint32_t gain,uint16_t mv,int16_t old,bool blank,j
   * switchable with 1152. The bound also keeps the uint32 product
   * gain*vd below 2^32 (gain <= 2^24, vd <= 200: 3.4e9): check that product before raising it. */
  if(!p||!gain||gain>(1u<<24)||mv<3500||mv>20000||old< -480||old>480)return false;
- /* gain is Q24 Nm/V. */
+ /* gain is Q24 TU/V (N*m/V Q23; joint_control.h). */
  uint32_t vd=mv%100u==0u?mv/100u:0u;
  uint64_t rail=vd?(gain*vd)/10u:(uint64_t)gain*mv/1000u;
  if(!rail||rail>INT32_MAX)return false;
@@ -98,8 +98,8 @@ bool joint_set_gains(joint_control *s,const uint8_t *p,uint16_t n){
 bool joint_set_comp(joint_control *s,const uint8_t *p,uint16_t n){
  if(!s||!p||n!=JC_COMP_BYTES||fw_le32(p+36)!=JC_COMP_MAGIC)return false;
  jc_comp c={ri32(p),ri32(p+4),ri32(p+8),ri32(p+12),ri32(p+16),ri32(p+20),fw_le32(p+24),ri32(p+28),fw_le32(p+32)&0xffu,((fw_le32(p+32)>>8)&1u)!=0};
- if(c.jfb_q24<0||c.jfb_q24>83886||c.afilt_shift>7u||(fw_le32(p+32)>>9))return false;   /* jfb <= 5e-3 kg*m^2 */
- /* bounds: c0<=0.1 Nm, c1<=1.0, b<=0.05 Nm*s/rad, ja<=0.01 kg*m^2, 0.01<=veps<=5 rad/s, boost<=0.3 Nm, <=40 ticks */
+ if(c.jfb_q24<0||c.jfb_q24>83886||c.afilt_shift>7u||(fw_le32(p+32)>>9))return false;   /* jfb <= 5e-3 TU*s^2/rad = 1e-2 kg*m^2 */
+ /* bounds (TU; N*m x2): c0<=0.1 TU, c1<=1.0, b<=0.05 TU*s/rad, ja<=0.01 TU*s^2/rad, 0.01<=veps<=5 rad/s, boost<=0.3 TU, <=40 ticks */
  if(c.c0_q24<0||c.c0_q24>1677722||c.c1_q16<0||c.c1_q16>65536||c.b_q16<0||c.b_q16>3277||c.ja_q24<0||c.ja_q24>167772
     ||((c.c0_q24||c.c1_q16)&&c.veps_q16<655)||c.veps_q16>327680||c.boost_q24<0||c.boost_q24>5033165||c.boost_ticks>40u)return false;
  s->comp=c;s->boost_left=0;return true;
@@ -114,6 +114,9 @@ bool joint_set_hpd(joint_control *s,const uint8_t *p,uint16_t n){
  if(h.kd_q16<0||h.kd_q16>65536||(h.kd_q16&&(h.shift<4u||h.shift>12u))||(!h.kd_q16&&h.shift>12u))return false;
  s->hpd=h;s->v_lp_q16=s->v_hat_q16;return true;   /* start with no high-pass transient */
 }
+/* fast19 brake at zero (1156 bit 0): while an output is permitted, a zero stays a planned output, so the tick holds the
+ * bridge braking instead of disabling it. Not permitted, terminal or before history 3: fast18. */
+static bool holds_zero(const joint_control *s,bool permit){return s->brake&&permit&&!s->terminal&&s->history>=3;}
 bool joint_prepare(joint_control *s,int64_t target,int32_t velocity,int32_t accel,uint16_t mv,bool permit){
  if(!s||!s->configured||s->busy)return false;
  joint_plan plan={0};
@@ -159,15 +162,15 @@ bool joint_prepare(joint_control *s,int64_t target,int32_t velocity,int32_t acce
   else s->flags=(uint16_t)((s->flags&~(uint16_t)(JC_QUANTIZED|JC_SATURATED|JC_BLANKED|JC_LIMITED))|plan.flags|f);
  }else s->requested_q24=0;
  if(s->terminal||!permit)plan=(joint_plan){0};
- if(!plan.pwm&&joint_off(s))return false;
+ if(!plan.pwm&&joint_off(s)&&!holds_zero(s,permit))return false;
  s->planned_pwm=plan.pwm;s->nominal_q24=plan.nominal_q24;return true;
 }
 bool joint_prepare_pwm(joint_control *s,int16_t pwm,uint16_t mv,bool permit){
  if(!s||!s->configured||s->busy)return false;
  s->planned_pwm=0;s->nominal_q24=0;
  int16_t p=(permit&&!s->terminal&&s->history>=3&&pwm>=-480&&pwm<=480)?pwm:0;
- if(!p&&joint_off(s)){s->requested_q24=0;return false;}
- /* nominal torque = gain*V*pwm/480 (gain Q24 Nm/V, mv millivolts) */
+ if(!p&&joint_off(s)&&!holds_zero(s,permit)){s->requested_q24=0;return false;}
+ /* nominal torque = gain*V*pwm/480 (gain Q24 TU/V, mv millivolts; TU Q24) */
  uint64_t nm=((uint64_t)s->gain_q24*mv*(uint32_t)(p<0?-p:p))/480000u;int64_t nominal=p<0?-(int64_t)nm:(int64_t)nm;
  s->planned_pwm=p;s->nominal_q24=(int32_t)nominal;s->requested_q24=nominal;
  s->flags=(uint16_t)(s->flags&~(uint16_t)(JC_QUANTIZED|JC_SATURATED|JC_BLANKED|JC_LIMITED));return true;

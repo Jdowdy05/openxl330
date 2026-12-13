@@ -47,7 +47,8 @@ static char *put_str(char *o,const char *s){while(*s)*o++=*s++;return o;}
 #endif
 /* the plant and the host defaults of each gear: the M077 runs 1/r faster with r times the torque and r^2 the
  * inertia at the output, so its acceleration per duty and its friction (per inertia) are 1/r the M288's; its host
- * defaults are K x r and the gains x r^2; its jump gate is 32 counts per tick. */
+ * defaults are K x r and the gains x r^2; its jump gate is 32 counts per tick. Values are in the firmware's torque unit TU
+ * (1 TU = 2 N*m): K 0.0504, Kp 3.5, Kd 0.10, limit 2, which hosts label K 0.1008, Kp 7.0, Kd 0.20, limit 4 in N*m. */
 #if defined(APP_GEAR) && APP_GEAR == 77
 enum { PLANT_DRIVE = 7034, PLANT_FRICTION = 353, GATE = 32 };
 #define DEF_KP Q16I(253,1000)
@@ -155,7 +156,7 @@ enum {K0=737857423u,K1=69489982u,K2=3272216u};
 static void config(int32_t kp_q16,int32_t kd_q16,uint32_t gain_q24,uint32_t limit_q24,uint32_t k0,uint32_t k1,uint32_t k2,int32_t dz,int32_t resync,uint32_t flags){
  uint8_t b[48]={0};p32(b,++token);p32(b+4,(uint32_t)kp_q16);p32(b+8,(uint32_t)kd_q16);p32(b+12,gain_q24);p32(b+16,limit_q24);
  p32(b+20,k0);p32(b+24,k1);p32(b+28,k2);p32(b+32,(uint32_t)dz);p32(b+36,(uint32_t)resync);p32(b+40,flags);p32(b+44,JC_CONFIG_MAGIC);(void)wr(320,48,b);}
-static void config_default(void){config(DEF_KP,DEF_KD,DEF_K,2u<<24,K0,K1,K2,0,16<<20,1u);}  /* openxl330 defaults of the gear (M288: Kp 3.5, Kd 0.10, K 0.0504), limit 2 */
+static void config_default(void){config(DEF_KP,DEF_KD,DEF_K,2u<<24,K0,K1,K2,0,16<<20,1u);}  /* the hosts' defaults for this gear, in TU */
 static void gains(int32_t kp,int32_t kd){uint8_t b[8];p32(b,(uint32_t)kp);p32(b+4,(uint32_t)kd);(void)wr(328,8,b);}
 static void comp(const int32_t v[9]){uint8_t b[40];for(unsigned i=0;i<9;i++)p32(b+4*i,(uint32_t)v[i]);p32(b+36,JC_COMP_MAGIC);(void)wr(324,40,b);}
 static void target(int32_t counts,uint32_t ticks,uint32_t profile){uint8_t b[16];p32(b,(uint32_t)counts);p32(b+4,ticks);p32(b+8,profile);p32(b+12,0);(void)wr(256,16,b);}
@@ -244,9 +245,18 @@ static void sc_fast(void){                 /* near the jump gate: fast free spin
  wr_i32(260,480);run(600);wr_i32(260,-480);run(400);wr_i32(260,300);run(200);wr_i32(260,INT32_MIN);run(400);
  int32_t h0=s.position_counts;target(h0-deg(1080),900,1);run(1100);target(h0,500,0);run(800);off();run(20);
 }
+static void sc_brake(void){               /* fast19 brake at zero: write 1156 bit 0 sets control.brake (main.c then holds the bridge
+                                              braking on a planned zero); hold, open-loop duty 0, raw torque 0, pushes while braking,
+                                              OFF and ARM again (OFF coasts: no planned output) */
+ boot(2048);s.control.brake=true;config_default();run(5);arm();run(200);
+ P.ext=600;run(60);P.ext=0;run(100);
+ wr_i32(260,0);run(50);wr_i32(260,150);run(40);wr_i32(260,0);run(60);P.ext=-800;run(40);P.ext=0;run(40);wr_i32(260,INT32_MIN);run(100);
+ wr_i32(268,0);run(60);wr_i32(268,(int32_t)Q24I(1,100));run(40);wr_i32(268,0);run(60);wr_i32(268,INT32_MIN);run(100);
+ off();run(30);arm();run(50);off();run(20);s.control.brake=false;
+}
 static const struct {const char *name;void (*fn)(void);} scenarios[]={
  {"hold",sc_hold},{"moves",sc_moves},{"torque",sc_torque},{"tuning",sc_tuning},{"estimators",sc_estimators},
- {"sensors",sc_sensors},{"protect",sc_protect},{"fast",sc_fast}};
+ {"sensors",sc_sensors},{"protect",sc_protect},{"fast",sc_fast},{"brake",sc_brake}};
 int golden_main(void){
  uint64_t all=UINT64_C(0xcbf29ce484222325);char line[96];
  for(unsigned i=0;i<sizeof scenarios/sizeof scenarios[0];i++){

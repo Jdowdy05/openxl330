@@ -42,9 +42,9 @@ static void law_tests(void){
  /* P term: error 100 counts, v_hat = 0 at rest */
  int64_t target=(int64_t)1100*6588400;
  assert(joint_prepare(&c,target,0,0,5000,true));
- double e=100*RAD_PER_COUNT,u=2.0*e; /* 0.307 Nm > 0.3 limit -> limited */
+ double e=100*RAD_PER_COUNT,u=2.0*e; /* 0.307 TU > 0.3 limit -> limited */
  assert(c.flags&JC_LIMITED);assert(c.requested_q24==(int64_t)Q24(0.3));
- /* rail at 5.0 V: 0.0588*5 = 0.294 Nm < 0.3 -> saturated full PWM */
+ /* rail at 5.0 V: 0.0588*5 = 0.294 TU < 0.3 -> saturated full PWM */
  assert(c.planned_pwm==480&&(c.flags&JC_SATURATED));
  assert(joint_applied(&c,c.planned_pwm,true)&&c.actual_pwm==480);
  /* small error: exact law, unclamped */
@@ -243,21 +243,21 @@ static void openloop_tests(void){
  puts("open-loop duty: bounds, OFF gating, direct duty incl. fast reversal, nominal torque, exit re-anchors PD, Stop clears PASS");
 }
 
-/* fast16 torque modes. 264: output torque (Nm Q24) through the gear-train
+/* fast16 torque modes. 264: output torque (TU Q24) through the gear-train
  * compensation instead of the PD law; 268: raw motor torque, no compensation; INT32_MIN to 260/264/268 leaves the mode and
  * holds here. Interactions: duty and torque exclude each other, a goal (256) is refused in torque mode, OFF/faults clear it,
  * only the configured torque limit and the duty saturation apply. */
-#define S24(x) ((int32_t)Q24(x))   /* signed Nm Q24 */
+#define S24(x) ((int32_t)Q24(x))   /* signed TU Q24 */
 static void torque_tests(void){
  /* joint level: a moving shaft (2 rad/s) with comp, PD gains large and the target far away: the PD law is ignored */
  joint_control c;joint_init(&c);uint8_t cb[JC_CONFIG_BYTES];config(cb,1,20,1.0,0.0588,2.0);assert(joint_configure(&c,cb,48));
  c.terminal=false;uint8_t p[40];memset(p,0,40);p32(p,S24(0.0055));p32(p+4,(uint32_t)Q16(0.36));p32(p+8,(uint32_t)Q16(0.024));p32(p+16,(uint32_t)Q16(0.1));p32(p+36,JC_COMP_MAGIC);
  assert(joint_set_comp(&c,p,40));
  double cpt=2.0*0.0005/RAD_PER_COUNT;for(int k=0;k<2000;k++){double y=1000+cpt*k;int32_t w=(int32_t)floor(y);int32_t f=(int32_t)lround((y-w)*65536);if(f==65536){w++;f=0;}assert(joint_observe(&c,w,f,true));}
- int64_t far=c.angle_q32-((int64_t)3<<32);   /* 3 rad behind: Kp 20 would want -60 Nm */
+ int64_t far=c.angle_q32-((int64_t)3<<32);   /* 3 rad behind: Kp 20 would want -60 TU */
  c.tau_mode=JC_TAU_COMP;c.tau_q24=S24(0.05);assert(joint_prepare(&c,far,0,0,5000,true));
  double v=c.v_hat_q16/65536.0,want=0.0055*fmin(1,v/0.1)+0.36*0.05+0.024*v;
- printf("torque mode 0.05 Nm at %.3f rad/s: requested %.5f, comp %.5f (want %.5f)\n",v,c.requested_q24/16777216.0,c.comp_q24/16777216.0,want);
+ printf("torque mode 0.05 TU at %.3f rad/s: requested %.5f, comp %.5f (want %.5f)\n",v,c.requested_q24/16777216.0,c.comp_q24/16777216.0,want);
  assert(c.requested_q24==S24(0.05)&&fabs(c.comp_q24/16777216.0-want)<2e-4&&c.planned_pwm>0&&!(c.flags&JC_LIMITED));
  int16_t with_comp=c.planned_pwm;
  c.tau_mode=JC_TAU_RAW;assert(joint_prepare(&c,far,0,0,5000,true));
@@ -267,7 +267,7 @@ static void torque_tests(void){
  assert(c.requested_q24==-S24(2.0)&&(c.flags&JC_LIMITED)&&c.planned_pwm==-480);   /* only the configured limit, then duty saturation */
  c.tau_mode=JC_TAU_PD;assert(joint_prepare(&c,far,0,0,5000,true)&&c.requested_q24<-S24(1.9));   /* back to the PD law */
  /* model check: commanded N*m -> duty through the torque constant K (config 320
-  * gain, Nm/V at the output) and the supply, duty = round(480 * tau_motor / (K * V)), saturating at 480; raw: tau_motor =
+  * gain, TU/V at the output) and the supply, duty = round(480 * tau_motor / (K * V)), saturating at 480; raw: tau_motor =
   * tau; comp (this shaft turns at +2 rad/s): tau_motor = tau + c0*sat(v/veps) + c1*|tau| + b*v. Both signs, three supplies. */
  {static const double taus[]={0.001,0.005,0.02,0.05,0.1,0.15,0.2,0.3,1.0};static const uint16_t mvs[]={3700,5000,6500};unsigned checked=0;
   double vv=c.v_hat_q16/65536.0;
@@ -366,7 +366,7 @@ static void comp_negative_direction_tests(void){
   assert(joint_prepare(&c,c.angle_q32,0,0,5000,true));
   double v=c.v_hat_q16/65536.0,want=0.0055*(v>0?fmin(1,v/0.1):-fmin(1,-v/0.1))+0.024*v;
   assert(fabs(c.comp_q24/16777216.0-want)<2e-4);
-  printf("comp at %+.3f rad/s: %+.5f Nm (want %+.5f)\n",v,c.comp_q24/16777216.0,want);
+  printf("comp at %+.3f rad/s: %+.5f TU (want %+.5f)\n",v,c.comp_q24/16777216.0,want);
  }
 }
 static void comp_tests(void){comp_negative_direction_tests();
@@ -380,13 +380,13 @@ static void comp_tests(void){comp_negative_direction_tests();
  double cpt=2.0*0.0005/RAD_PER_COUNT;for(int k=0;k<2000;k++){double y=1000+cpt*k;int32_t w=(int32_t)floor(y);int32_t f=(int32_t)lround((y-w)*65536);if(f==65536){w++;f=0;}assert(joint_observe(&c,w,f,true));}
  assert(joint_prepare(&c,c.angle_q32,0,0,5000,true));
  double v=c.v_hat_q16/65536.0,want=0.0055*fmin(1,v/0.1)+0.024*v;
- printf("comp at %.3f rad/s: %.5f Nm (want %.5f)\n",v,c.comp_q24/16777216.0,want);assert(fabs(c.comp_q24/16777216.0-want)<2e-4&&c.planned_pwm>0);
- /* load term scales with |tau|: Kp live = 1 Nm/rad, 0.1 rad error -> tau 0.1, comp adds 0.36*0.1 */
+ printf("comp at %.3f rad/s: %.5f TU (want %.5f)\n",v,c.comp_q24/16777216.0,want);assert(fabs(c.comp_q24/16777216.0-want)<2e-4&&c.planned_pwm>0);
+ /* load term scales with |tau|: Kp live = 1 TU/rad, 0.1 rad error -> tau 0.1, comp adds 0.36*0.1 */
  uint8_t g[8];p32(g,(uint32_t)Q16(1.0));p32(g+4,0);assert(joint_set_gains(&c,g,8));
  assert(joint_prepare(&c,c.angle_q32+(int64_t)(0.1*4294967296.0),0,0,5000,true));
  want=0.1+(0.0055+0.36*0.1)*fmin(1,v/0.1)+0.024*v;double got=(c.requested_q24+c.comp_q24)/16777216.0;
  assert(fabs(got-want)<5e-4);
- /* inertia feedforward: 1.2e-3 * 100 rad/s^2 = 0.12 Nm */
+ /* inertia feedforward: 1.2e-3 * 100 rad/s^2 = 0.12 TU */
  p32(g,0);assert(joint_set_gains(&c,g,8));memset(p,0,40);p32(p+12,Q24(1.2e-3));p32(p+16,(uint32_t)Q16(0.1));p32(p+36,JC_COMP_MAGIC);assert(joint_set_comp(&c,p,40));
  assert(joint_prepare(&c,c.angle_q32,0,Q16(100.0),5000,true));assert(fabs(c.requested_q24/16777216.0-0.12)<1e-4);
  /* bounds + live gains validation */
@@ -474,7 +474,7 @@ static void comp2_tests(void){
  memset(g,0,16);p32(g+12,JC_COMP2_MAGIC);assert(joint_set_comp2(&c,g,16));assert(fabs(comp2_torque(&c)-off)<1e-9);  /* all-zero = off */
  p32(g,(uint32_t)Q16(0.0065));assert(joint_set_comp2(&c,g,16));
  double full=comp2_torque(&c);c.actual_pwm=0;double zero=comp2_torque(&c);c.actual_pwm=-240;double half=comp2_torque(&c);
- printf("comp2: b_eff*v at |duty| 100/0/50 %%: %.4f %.4f %.4f Nm (want 0.0320 0.0450 0.0385)\n",full,zero,half);
+ printf("comp2: b_eff*v at |duty| 100/0/50 %%: %.4f %.4f %.4f TU (want 0.0320 0.0450 0.0385)\n",full,zero,half);
  assert(fabs(full-0.032)<2e-4&&fabs(zero-0.045)<2e-4&&fabs(half-0.0385)<2e-4);
  /* gate: jfb 0.5e-3, a = -40 rad/s^2 (braking), v = +0.1 rad/s (< vgate 0.3) */
  memset(p,0,40);p32(p+16,(uint32_t)Q16(0.1));p32(p+28,Q24(0.5e-3));p32(p+36,JC_COMP_MAGIC);
@@ -504,7 +504,7 @@ static void hpd_tests(void){
  for(int k=0;k<4000;k++){double y=1000+cpt*k;int32_t w=(int32_t)floor(y);int32_t f=(int32_t)lround((y-w)*65536);if(f==65536){w++;f=0;}
   assert(joint_observe(&c,w,f,true));if(k>=3){(void)joint_prepare(&c,c.angle_q32,0,0,5000,true);double q=fabs(c.comp_q24/16777216.0);if(k<400&&q>peak)peak=q;}}
  double late=c.comp_q24/16777216.0;
- printf("hp damping: kd 0.02 shift 8 at steady 2 rad/s: early peak %.4f Nm, after 2 s %.5f Nm\n",peak,late);
+ printf("hp damping: kd 0.02 shift 8 at steady 2 rad/s: early peak %.4f TU, after 2 s %.5f TU\n",peak,late);
  assert(peak>0.02&&fabs(late)<0.001);
  /* a sudden velocity change is damped at full kd */
  c.v_lp_q16=0;c.v_hat_q16=Q16(2.0);(void)joint_prepare(&c,c.angle_q32,0,0,5000,true);assert(fabs(c.comp_q24/16777216.0+0.04)<2e-4);

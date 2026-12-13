@@ -17,7 +17,9 @@ from dataclasses import dataclass, field
 
 from . import models
 from .errors import BusUncertain, CalibrationError, Error, Faulted, InvalidArgument, NoReply, NotEnabled, NotSupported, Refused, Rejected
-from .registers import (VOLTAGE_PROTECTION, warning_names, BAUD, BUSDIAG, CLEAR_FAULTS, COMP, DUTY, DUTY_FULL, FAULT_NAMES, GAINS, HEARTBEAT,
+from .registers import (GAIN_Q, TORQUE_Q,
+                        VOLTAGE_PROTECTION, warning_names, BAUD, BUSDIAG, CLEAR_FAULTS, COMP, DUTY, DUTY_FULL,
+                        FAULT_NAMES, GAINS, HEARTBEAT,
                         LAST_RESET, LEASE, LED, MAX_TARGET_COUNTS, MIN_TARGET_COUNTS,
                         FW231_MARKER, MARKER, MAX_REFERENCE_TICKS, MOTION, PD_CONFIG, PD_CONFIG_READ, POSITION,
                         REPLY_TIMING, SNAPSHOT, STATUS, STATUS_ARM, STATUS_CONTROL, TARGET, TICK_HZ, TORQUE, COUNTS_PER_REV,
@@ -28,7 +30,8 @@ from .registers import (VOLTAGE_PROTECTION, warning_names, BAUD, BUSDIAG, CLEAR_
                         DAQ_COLUMNS, DAQ_COUNTERS, DAQ_DECIMATION, DAQ_DRAIN, DAQ_READS, DAQ_RECORD_BYTES,
                         DAQ_RING_RECORDS, decode_daq_counters, decode_daq_record, SET_ID, SETTINGS, SETTINGS_READ,
                         SET_ID_QUIET_S, SET_ID_REPLY_S, decode_baud_settings, decode_id_log, encode_save_baud,
-                        DEVBLOCK, RESCUE_WINDOW_S, parse_devcfg, rate_text)
+                        DEVBLOCK, RESCUE_WINDOW_S, parse_devcfg, rate_text, DRIVER_STATUS, DRIVER_OPTIONS,
+                        decode_driver_status, encode_driver_options)
 from .wire import APP_BAUD
 
 PROFILES = {'quintic': 0, 'linear': 1}
@@ -84,11 +87,26 @@ class Protections:
     current_rms_a: float
 
 
+@dataclass(frozen=True)
+class DriverStatus:
+    """Read 1156 (Servo.driver_status, release 19+): the two RAM driver options (both off after every boot) and the
+    counters since the last write of them. checked: control ticks checked with the driver gate high (counts only
+    while the servo is enabled and fault_check is on); lows: PA12 low samples among them; run: the current run of
+    consecutive lows; run_max: the longest run. 51 in a row (25.5 ms) latch the fault 'driver'. A real driver cut-out
+    has not been seen on hardware."""
+    brake: bool
+    fault_check: bool
+    checked: int
+    lows: int
+    run: int
+    run_max: int
+
+
 # (field, scale, firmware bound on the word, SI text) for the six scaled coefficients of 324, in word order 0..5
-_COMP_SCALED = (('friction', 2 ** 24, 1677722, '0..0.1 N*m'), ('friction_load', 2 ** 16, 65536, '0..1'),
-                ('damping', 2 ** 16, 3277, '0..0.05 N*m*s/rad'), ('inertia_ff', 2 ** 24, 167772, '0..0.01 kg*m^2'),
-                ('friction_speed', 2 ** 16, 327680, '0..5 rad/s'), ('boost', 2 ** 24, 5033165, '0..0.3 N*m'))
-_COMP_JFB_MAX = 83886                    # inertia_fb <= 5e-3 kg*m^2 (Q24)
+_COMP_SCALED = (('friction', 2 ** 23, 1677722, '0..0.2 N*m'), ('friction_load', 2 ** 16, 65536, '0..1'),
+                ('damping', 2 ** 15, 3277, '0..0.1 N*m*s/rad'), ('inertia_ff', 2 ** 23, 167772, '0..0.02 kg*m^2'),
+                ('friction_speed', 2 ** 16, 327680, '0..5 rad/s'), ('boost', 2 ** 23, 5033165, '0..0.6 N*m'))
+_COMP_JFB_MAX = 83886                    # inertia_fb <= 1e-2 kg*m^2 (Q23)
 _COMP_VEPS_MIN = 655                     # friction_speed >= 0.01 rad/s when friction or friction_load is used
 
 
@@ -130,8 +148,8 @@ class Compensation:
         """From the nine 324 words (registers.decode_comp, Model.comp_default)."""
         w = tuple(words)
         scaled = {name: w[k] / scale for k, (name, scale, _, _) in enumerate(_COMP_SCALED)}
-        return cls(**scaled, boost_s=w[6] / TICK_HZ, inertia_fb=w[7] / 2 ** 24, accel_filter_shift=w[8] & 0xFF,
-                   fast_accel=bool(w[8] >> 8 & 1), torque=torque_q24 / 2 ** 24)
+        return cls(**scaled, boost_s=w[6] / TICK_HZ, inertia_fb=w[7] / TORQUE_Q, accel_filter_shift=w[8] & 0xFF,
+                   fast_accel=bool(w[8] >> 8 & 1), torque=torque_q24 / TORQUE_Q)
 
     def words(self) -> tuple:
         """The nine 324 words, checked against the firmware's bounds (InvalidArgument names the field)."""
@@ -144,9 +162,9 @@ class Compensation:
         ticks = round(real(self.boost_s, 'boost_s') * TICK_HZ)
         if not 0 <= ticks <= 40:
             raise InvalidArgument(f'compensation boost_s {self.boost_s!r} is out of range: use 0..0.02 s')
-        jfb = round(real(self.inertia_fb, 'inertia_fb') * 2 ** 24)
+        jfb = round(real(self.inertia_fb, 'inertia_fb') * TORQUE_Q)
         if not 0 <= jfb <= _COMP_JFB_MAX:
-            raise InvalidArgument(f'compensation inertia_fb {self.inertia_fb!r} is out of range: use 0..0.005 kg*m^2')
+            raise InvalidArgument(f'compensation inertia_fb {self.inertia_fb!r} is out of range: use 0..0.01 kg*m^2')
         shift = self.accel_filter_shift
         if isinstance(shift, bool) or not isinstance(shift, numbers.Integral) or not 0 <= shift <= 7:
             raise InvalidArgument(f'compensation accel_filter_shift {shift!r}: use an integer 0..7')
@@ -214,7 +232,7 @@ def daq_columns(calibration, servo_id, records) -> dict:
         cols['reference_velocity'].append(sign * r['vd_q16'] / 65536)
         cols['velocity'].append(sign * r['v_hat_q16'] / 65536)
         cols['acceleration'].append(sign * r['a_hat_q4'] / 16)
-        cols['torque'].append(sign * r['torque_q24'] / 2 ** 24)
+        cols['torque'].append(sign * r['torque_q24'] / TORQUE_Q)
         cols['duty_command'].append(sign * r['command'] / DUTY_FULL)
         cols['duty'].append(sign * r['actual'] / DUTY_FULL)
         cols['flags'].append(r['flags'])
@@ -223,8 +241,8 @@ def daq_columns(calibration, servo_id, records) -> dict:
 
 def to_pd_config(config_raw, comp_raw) -> PDConfig:
     w = decode_pd_config(config_raw)
-    return PDConfig(bool(w['configured']), w['kp_q16'] / 65536, w['kd_q16'] / 65536, w['gain_q24'] / 2 ** 24,
-                    w['torque_limit_q24'] / 2 ** 24, to_compensation(comp_raw).active, w['token'], w['epoch'], w)
+    return PDConfig(bool(w['configured']), w['kp_q16'] / GAIN_Q, w['kd_q16'] / GAIN_Q, w['gain_q24'] / TORQUE_Q,
+                    w['torque_limit_q24'] / TORQUE_Q, to_compensation(comp_raw).active, w['token'], w['epoch'], w)
 
 
 def to_compensation(raw) -> Compensation:
@@ -326,12 +344,12 @@ def real(value, what) -> float:
 
 
 def check_gains(kp, kd):
-    """Gains within the firmware's PD bounds: 0 <= kp <= 50 N*m/rad, 0 <= kd <= 2 N*m*s/rad."""
+    """Gains within the firmware's PD bounds: 0 <= kp <= 100 N*m/rad, 0 <= kd <= 4 N*m*s/rad."""
     kp, kd = real(kp, 'kp'), real(kd, 'kd')
-    if not 0 <= kp <= 50:
-        raise InvalidArgument(f'kp {kp!r} N*m/rad is out of range: use 0 <= kp <= 50')
-    if not 0 <= kd <= 2:
-        raise InvalidArgument(f'kd {kd!r} N*m*s/rad is out of range: use 0 <= kd <= 2')
+    if not 0 <= kp <= 100:
+        raise InvalidArgument(f'kp {kp!r} N*m/rad is out of range: use 0 <= kp <= 100')
+    if not 0 <= kd <= 4:
+        raise InvalidArgument(f'kd {kd!r} N*m*s/rad is out of range: use 0 <= kd <= 4')
     return kp, kd
 
 
@@ -427,12 +445,11 @@ def save_preflight(wire, infos, ids):
     """Before saving a start-up rate on `ids` (write 1148), with nothing written: NotSupported naming those without the
     settings log (performance images of release 18 and later have it), Refused naming those that are enabled or whose log page an
     option-byte write protection covers."""
-    from .install import update_command
     no_log = [i for i in ids if 'saved_baud' not in infos[i].features]
     if no_log:
         raise NotSupported(f'{ids_text(no_log)} cannot save a start-up rate (performance images of release 18 and later can; the '
-                           f'logging images have no settings log): update with `{update_command(wire, no_log[0])}`. '
-                           f'Nothing was written')
+                           f'logging images have no settings log): update with '
+                           f'`{update_command_of(wire, infos[no_log[0]])} --variant performance`. Nothing was written')
     armed, protected = [], []
     for i in ids:
         if decode_control_status(wire.read(i, *STATUS_CONTROL))['enabled']:
@@ -463,16 +480,15 @@ def save_rate(wire, servo_id, bps) -> dict:
 
 def require_torque_command(bus, ids, infos):
     """NotSupported naming the members whose firmware has no torque command (before release 16 / ABI 4)."""
-    from .install import update_command
     old = [i for i in ids if 'torque_command' not in infos[i].features]
     if old:
         raise NotSupported(f'{ids_text(old)} run{"s" if len(old) == 1 else ""} firmware without the torque command '
-                           f'(release 16, ABI 4, adds it): `{update_command(bus.wire, old[0])}` installs the bundled '
-                           f'release')
+                           f'(release 16, ABI 4, adds it): `{update_command_of(bus.wire, infos[old[0]])}` installs '
+                           f'the bundled release')
 
 
 def check_torque(value, what='torque'):
-    """A torque in N*m as a float, and its Q24 bytes (InvalidArgument outside -128..128)."""
+    """A torque in N*m as a float, and its Q23 bytes (InvalidArgument outside -256..256)."""
     value = real(value, what)
     encode_torque(value)
     return value
@@ -517,10 +533,9 @@ def voltage_switch(servo, on):
             return wire.read(servo.id, VOLTAGE_PROTECTION, 1) == b'\x01'
         wire.write(servo.id, VOLTAGE_PROTECTION, b'\x01' if on else b'\x00')
     except Rejected:                                       # 1152 is allowed at any time: a refusal means no 1152
-        from .install import update_command
         raise NotSupported(f'ID {servo.id} runs {servo.info.release}, which has no upper-voltage protection switch '
                            f'(register 1152, the release 17 images have it): update it with '
-                           f'`{update_command(wire, servo.id)}`') from None
+                           f'`{update_command_of(wire, servo.info)}`') from None
     return on
 
 
@@ -613,6 +628,12 @@ def model_of(info):
     return models.by_name(info.model) or models.M288
 
 
+def update_command_of(wire, info):
+    """install.update_command for the servo of a ServoInfo: with --beta when its own model is a beta."""
+    from .install import update_command
+    return update_command(wire, info.id, beta=model_of(info).beta)
+
+
 def configure(bus, servo_id, kp, kd, model=models.M288):
     """Read the current compensation and config before writing new acknowledged PD settings."""
     wire = bus.wire
@@ -667,13 +688,12 @@ def not_enabled(statuses) -> NotEnabled:
 
 def targets_rejected(bus, ids, infos) -> Rejected:
     """Rejected (error 7) naming the servos whose new target did not take, with the likely reason for each."""
-    from .install import update_command
     reasons = []
     for servo_id in ids:
         if 'release_id' not in infos[servo_id].features:
             reasons.append(f'ID {servo_id}: a move is still running (firmware older than release 12): it takes a new '
-                           f'target once the running move ends; `{update_command(bus.wire, servo_id)}` installs a '
-                           f'release that retargets a running move')
+                           f'target once the running move ends; `{update_command_of(bus.wire, infos[servo_id])}` '
+                           f'installs a release that retargets a running move')
         elif 'torque_command' in infos[servo_id].features:
             reasons.append(f"ID {servo_id}: refused; it is in torque mode (call release_torque() first), or an expired "
                            f"'hold' lease refuses motion until enable() re-arms the servo (lease_status() shows it)")
@@ -750,9 +770,8 @@ class Servo:
         """Why the servo last started (registers.decode_reset). NotSupported before release 11."""
         wire = self._wire
         if 'last_reset' not in self._info.features:
-            from .install import update_command
             raise NotSupported(f'ID {self.id} runs {self._info.release}, which has no last-reset register (release 11 '
-                               f'and later have it): update it with `{update_command(wire, self.id)}`')
+                               f'and later have it): update it with `{update_command_of(wire, self._info)}`')
         return decode_reset(wire.read(self.id, *LAST_RESET))
 
     def baud_settings(self) -> dict:
@@ -762,10 +781,50 @@ class Servo:
         release 18 and on the logging images (no settings log)."""
         wire = self._wire
         if 'saved_baud' not in self._info.features:
-            from .install import update_command
             raise NotSupported(f'ID {self.id} runs {self._info.release}, which cannot save a start-up rate (the release 18 '
-                               f'performance images can): update it with `{update_command(wire, self.id)}`')
+                               f'performance images can): update it with '
+                               f'`{update_command_of(wire, self._info)} --variant performance`')
         return decode_baud_settings(wire.read(self.id, *SETTINGS_READ))
+
+    def _driver_gate(self):
+        if 'driver_options' not in self._info.features:
+            raise NotSupported(f'ID {self.id} runs {self._info.release}, which has no driver options (the release 19 '
+                               f'images have them): update it with `{update_command_of(self._wire, self._info)}`')
+
+    def driver_status(self) -> DriverStatus:
+        """The driver options and counters (read 1156, release 19+); see DriverStatus. Both options are RAM: off after
+        every boot, and each set_driver_options write zeroes the counters.
+          brake: set_duty(0) and set_torque(0, compensate=False) brake; set_torque(0) with compensation does not.
+            Braking current is not seen by the current reading or the I2t shutoff.
+          fault_check: 51 lows in a row latch the fault 'driver'. A real driver cut-out has not been seen on hardware.
+        NotSupported before release 19."""
+        self._driver_gate()
+        return DriverStatus(**decode_driver_status(self._wire.read(self.id, *DRIVER_STATUS)))
+
+    def set_driver_options(self, *, brake=False, fault_check=False) -> DriverStatus:
+        """Set the two driver options (write 1156, release 19+) and return driver_status(). Both are RAM: they are off
+        after every boot, and every write sets both (an argument left out is off) and zeroes the counters. The servo
+        must be OFF (Refused otherwise, nothing written). NotSupported before release 19.
+          brake: with it on, set_duty(0) (260) and set_torque(0, compensate=False) (268) brake: the driver shorts the
+            motor through both low sides, and the PD brakes only when its output rounds to zero duty.
+            set_torque(0) with compensation (264) does NOT brake: a loaded joint falls faster than with torque OFF.
+            OFF and every fault still coast. Braking current bypasses the current sense, so the current reading and
+            the I2t shutoff do not see it.
+          fault_check: 51 lows in a row (25.5 ms) on the driver's fault line (PA12) latch the fault 'driver' and turn
+            the servo OFF. A real driver cut-out has not been seen on hardware."""
+        if not isinstance(brake, bool) or not isinstance(fault_check, bool):
+            raise InvalidArgument(f'brake and fault_check must be True or False, got {brake!r} and {fault_check!r}')
+        self._driver_gate()
+        wire = self._wire
+        if decode_control_status(wire.read(self.id, *STATUS_CONTROL))['enabled']:
+            raise refused_while_enabled([self.id], 'driver options not written')
+        try:
+            wire.write(self.id, DRIVER_OPTIONS, encode_driver_options(brake, fault_check))
+        except Rejected as e:
+            if e.error == 7:                               # armed between the status read and the write
+                raise refused_while_enabled([self.id], 'driver options not written') from None
+            raise
+        return self.driver_status()
 
     def save_baud(self) -> dict:
         """Keep the rate this servo runs at now (the bus rate) as its start-up rate (write 1148; performance images of
@@ -791,10 +850,9 @@ class Servo:
         registers.decode_id_log. NotSupported on releases without the log."""
         wire = self._wire
         if 'set_id' not in self._info.features:
-            from .install import update_command
             raise NotSupported(f'ID {self.id} runs {self._info.release}, which has no settings log (the release 17 '
                                f'performance images and later have one): update it with '
-                               f'`{update_command(wire, self.id)}`')
+                               f'`{update_command_of(wire, self._info)} --variant performance`')
         return decode_id_log(wire.read(self.id, *SET_ID))
 
     def reply_timing(self) -> dict[str, int]:
@@ -845,9 +903,8 @@ class Servo:
     def _require_daq(self):
         wire = self._wire
         if 'daq' not in self._info.features:
-            from .install import update_command
             raise NotSupported(f'ID {self.id} runs {self._info.release}, which has no DAQ ring (only the logging images '
-                               f'have it): install one with `{update_command(wire, self.id)} --variant logging`')
+                               f'have it): install one with `{update_command_of(wire, self._info)} --variant logging`')
         return wire
 
     def daq(self, decimation=None) -> dict:
@@ -942,7 +999,7 @@ class Servo:
                 raise not_enabled({self.id: st})
 
     def set_gains(self, kp, kd):
-        """Live PD gains (N*m/rad, N*m*s/rad), applied at once: 0 <= kp <= 50, 0 <= kd <= 2. Needs configure() once per
+        """Live PD gains (N*m/rad, N*m*s/rad), applied at once: 0 <= kp <= 100, 0 <= kd <= 4. Needs configure() once per
         power-up (Refused otherwise)."""
         kp, kd = check_gains(kp, kd)
         try:
@@ -969,7 +1026,7 @@ class Servo:
         Compensation: Compensation.off(), default_compensation(), or one edited with dataclasses.replace(). It is
         checked against the firmware's bounds first (InvalidArgument, nothing sent). RAM only: every boot loads the
         image's table again. configure() picks its default gains by whether it is active, so call configure() again
-        after switching it (while OFF). The 3.5 / 0.10 gains are tuned with it: on the bench they buzzed
+        after switching it (while OFF). The 7.0 / 0.20 gains are tuned with it: on the bench they buzzed
         at hold (about 30 Hz) on a servo with the compensation zeroed."""
         data = check_compensation(compensation)
         self._wire.write(self.id, COMP[0], data)
@@ -1019,7 +1076,7 @@ class Servo:
         """What drives the motor now (read 640): {'mode': 'position' | 'duty' | 'torque' | 'raw_torque',
         'torque': the requested output torque in N*m after the configured limit (calibrated direction; the PD's own
         output in position mode), 'duty': the applied duty -1..1 (calibrated direction), 'saturated': the request needs
-        more than full duty, so the motor delivers less than asked (at the default 2 N*m limit, saturation is what
+        more than full duty, so the motor delivers less than asked (at the default 4 N*m limit, saturation is what
         bounds a large request), 'limited': the configured torque limit clipped the request}."""
         return drive_of(self._cal, self.id, self._wire.read(self.id, *SNAPSHOT))
 
@@ -1073,11 +1130,12 @@ class Servo:
         return change_id(self, new_id, records)[0]
 
     def _change_id(self, new_id, records):
-        from .install import set_id as set_id_run, update_command
+        from .install import set_id as set_id_run
         wire = self._wire
         if 'set_id' not in self._info.features:
             raise NotSupported(f'ID {self.id} runs {self._info.release}, which cannot change its ID over the bus '
-                               f'(release 17 and later can): update it with `{update_command(wire, self.id)}`')
+                               f'(the release 17 performance images and later can): update it with '
+                               f'`{update_command_of(wire, self._info)} --variant performance`')
         cal = self._cal
         if type(new_id) is int and new_id != self.id and 0 <= new_id <= 252 and cal.has(new_id):
             raise Refused(f'ID {new_id} already has a calibration entry on this host: reset it first (`openxl330 '

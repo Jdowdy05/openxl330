@@ -316,16 +316,25 @@ bool platform_control_timer_pending(void)
     return true;
 }
 
+/* fast19: the driver options reach the bridge through bridge_set_brake / bridge_fault_pin_init; the tick reads
+ * bridge_fault_pins (bit 0 gate latch high, bit 1 PA12 low), which a test sets. */
+static unsigned zero_sets, disables, fault_pin_inits;
+static bool mock_brake;
+static uint32_t mock_fault_pins;
 bool bridge_init(void) { return true; }
-void bridge_disable(void) { applied_pwm = 0; }
+void bridge_disable(void) { applied_pwm = 0; ++disables; }
 uint32_t bridge_faults(void) { return 0; }
 int16_t bridge_applied(void) { return applied_pwm; }
 bool bridge_set(int16_t pwm, uint16_t cap)
 {
     CHECK(pwm >= -(int)cap && pwm <= (int)cap);
     applied_pwm = pwm;
+    if (!pwm) ++zero_sets;
     return true;
 }
+void bridge_set_brake(bool on) { mock_brake = on; }
+void bridge_fault_pin_init(void) { ++fault_pin_inits; }
+uint32_t bridge_fault_pins(void) { return mock_fault_pins; }
 
 bool sensing_init(void) { return true; }
 bool sensing_encoder_restore(void) { return true; }
@@ -816,13 +825,149 @@ static void slow_long_reply(void)
 }
 
 /* Release number and ABI */
-static void release_18(void)
+static void release_19(void)
 {
     uint8_t packet[MAX_BATCH];
     enqueue(packet, rd(packet, DEVICE_ID, 1120, 16), false);
     run_foreground();
     check_status(0, 0, 16);
-    CHECK(get32(replies[0].bytes + 9) == (18u | ((uint32_t)FW231_VARIANT << 16) | (6u << 24)));
+    CHECK(get32(replies[0].bytes + 9) == (19u | ((uint32_t)FW231_VARIANT << 16) | (7u << 24)));   /* fast19: release 19 / ABI 7 */
+}
+
+/* ---- fast19 driver options: write/read 1156 ---- */
+static unsigned tick_n;
+static void ticks(unsigned n) { for (unsigned i = 0; i < n; ++i, ++tick_n) run_tick(1000u + tick_n * APP_PERIOD_US, 0, 8); }
+static size_t w1156(uint8_t *packet, const uint8_t *value, uint16_t size)
+{
+    uint8_t p[2 + 2] = {0};
+    put16(p, 1156); memcpy(p + 2, value, size);
+    return instruction(packet, DEVICE_ID, 3, p, 2u + size);
+}
+/* Boot: read 1156 (all zero), write 3 (both on: brake to the bridge and the joint, PA12 configured once), a 2 B write (5),
+ * unknown bit 2 (4; nothing changes). */
+static void driver_options_1156(void)
+{
+    uint8_t packet[MAX_BATCH], three = 3u, four = 4u, two[2] = {1u, 0u};
+    enqueue(packet, rd(packet, DEVICE_ID, 1156, 16), false);
+    enqueue(packet, w1156(packet, &three, 1), false);
+    enqueue(packet, w1156(packet, two, 2), false);
+    enqueue(packet, w1156(packet, &four, 1), false);
+    run_foreground();
+    check_status(0, 0, 16);
+    for (unsigned i = 0; i < 16u; ++i) CHECK(replies[0].bytes[9 + i] == 0u);
+    check_status(1, 0, 0); check_status(2, 5, 0); check_status(3, 4, 0);
+    CHECK(mock_brake && app.control.brake && fault_pin_inits == 1u);
+    uint8_t r[16];
+    CHECK(read_atomic(&app, 1156, 16, r) == 0 && get32(r) == 3u);
+    CHECK(read_atomic(&app, 1156, 12, r) == 5);
+}
+/* ARMED: 7 and nothing changes; OFF again: bit 1 alone (no brake), then 0 (both off; the pin stays configured). */
+static void driver_options_armed(void)
+{
+    uint8_t packet[MAX_BATCH], one = 1u, two = 2u, zero = 0u;
+    enqueue_at(packet, w1156(packet, &one, 1), 0, arm_now);
+    enqueue_at(packet, w1156(packet, &two, 1), 0, disarm_now);
+    enqueue(packet, w1156(packet, &zero, 1), false);
+    run_foreground();
+    check_status(0, 7, 0); check_status(1, 0, 0); check_status(2, 0, 0);
+    CHECK(!mock_brake && !app.control.brake && fault_pin_inits == 1u);
+    uint8_t r[16];
+    CHECK(read_atomic(&app, 1156, 16, r) == 0 && get32(r) == 0u);
+}
+/* Bit 1: a run of 51 gate-high ticks with PA12 low latches APP_FAULT_DRIVER; 50 does not; a high PA12 or a gate-low tick ends
+ * the run (gate-low ticks are not counted). */
+static void driver_check_trip(void)
+{
+    CHECK(app_init(&app, test_calibration, test_nv, true));
+    next_tick_us = 1000;
+    uint8_t two = 2u;
+    CHECK(write_atomic(&app, 1156, 1, &two) == 0);
+    CHECK(fault_pin_inits == 1u && !mock_brake && !app.control.brake);
+    mock_fault_pins = 3u; ticks(50); CHECK(app.faults == 0u);
+    mock_fault_pins = 1u; ticks(1);
+    uint8_t r[16];
+    CHECK(read_atomic(&app, 1156, 16, r) == 0);   /* run 0, longest 50 */
+    CHECK(get32(r) == 2u && get32(r + 4) == 51u && get32(r + 8) == 50u && get32(r + 12) == (50u << 16));
+    mock_fault_pins = 3u; ticks(50); CHECK(app.faults == 0u);
+    mock_fault_pins = 2u; ticks(3);
+    mock_fault_pins = 3u; ticks(50); CHECK(app.faults == 0u);
+    ticks(1); CHECK(app.faults == APP_FAULT_DRIVER);
+    CHECK(read_atomic(&app, 1156, 16, r) == 0);
+    fprintf(stdout, "1156 = %u %u %u %#x\n", get32(r), get32(r + 4), get32(r + 8), get32(r + 12));
+    CHECK(get32(r) == 2u && get32(r + 4) == 152u && get32(r + 8) == 151u && get32(r + 12) == (51u | (51u << 16)));
+    CHECK(write_atomic(&app, 1156, 1, &two) == 0);   /* every write resets the counters */
+    CHECK(read_atomic(&app, 1156, 16, r) == 0 && get32(r + 4) == 0u && get32(r + 8) == 0u && get32(r + 12) == 0u);
+}
+/* Bit 1 off (boot): nothing is counted or tripped, the pin is never configured (fast18). */
+static void driver_check_off(void)
+{
+    CHECK(app_init(&app, test_calibration, test_nv, true));
+    next_tick_us = 1000;
+    mock_fault_pins = 3u; ticks(200);
+    CHECK(app.faults == 0u && fault_pin_inits == 0u);
+    uint8_t r[16];
+    CHECK(read_atomic(&app, 1156, 16, r) == 0);
+    for (unsigned i = 0; i < 16u; ++i) CHECK(r[i] == 0u);
+}
+/* Configure, ARM in PD hold and drive open-loop duty +100; 5 ticks at that duty. */
+static void arm_duty_100(void)
+{
+    uint8_t b[48] = {0};
+    put32(b, 1u); put32(b + 4, 229376u); put32(b + 8, 6554u); put32(b + 12, 845414u); put32(b + 16, 2u << 24);
+    put32(b + 20, 737857423u); put32(b + 24, 69489982u); put32(b + 28, 3272216u); put32(b + 36, 16u << 20);
+    put32(b + 40, 1u); put32(b + 44, JC_CONFIG_MAGIC);
+    CHECK(write_atomic(&app, 320, 48, b) == 0);
+    ticks(10);                                       /* estimator history after the configure */
+    uint8_t m[16] = {0}, one = 1u;
+    put32(m, 0x80000000u); CHECK(write_atomic(&app, 260, 4, m) == 0);
+    put32(m, (uint32_t)app.position_counts); put32(m + 4, 1u); CHECK(write_atomic(&app, 256, 16, m) == 0);
+    CHECK(write_atomic(&app, 64, 1, &one) == 0);
+    ticks(5); CHECK(app.enabled && app.faults == 0u);
+    put32(m, 100u); CHECK(write_atomic(&app, 260, 4, m) == 0);
+    ticks(5); CHECK(applied_pwm == 100);
+}
+/* A trip while driving coasts in the SAME tick (the check runs before `if(app.faults)bridge_disable()`). */
+static void driver_check_trip_armed(void)
+{
+    CHECK(app_init(&app, test_calibration, test_nv, true));
+    next_tick_us = 1000;
+    ticks(40);
+    uint8_t two = 2u;
+    CHECK(write_atomic(&app, 1156, 1, &two) == 0);
+    mock_fault_pins = 1u;                            /* gate high, PA12 high while arming */
+    arm_duty_100();
+    mock_fault_pins = 3u; ticks(50);                 /* 50 lows: no trip, still driving */
+    CHECK(app.enabled && app.faults == 0u && applied_pwm == 100);
+    unsigned d = disables;
+    ticks(1);                                        /* the 51st low */
+    CHECK(app.faults == APP_FAULT_DRIVER && !app.enabled);
+    CHECK(disables - d == 1u && applied_pwm == 0);   /* coasting before the tick ends */
+}
+/* Brake at zero through the real tick (open-loop duty 0 after a drive): with bit 0 every tick sets duty 0 on the bridge
+ * (braking); without it the tick coasts (bridge_disable). OFF coasts either way. */
+static void driver_brake_tick(bool brake)
+{
+    CHECK(app_init(&app, test_calibration, test_nv, true));
+    next_tick_us = 1000;
+    ticks(40);
+    if (brake) {
+        uint8_t one = 1u;
+        CHECK(write_atomic(&app, 1156, 1, &one) == 0);
+        CHECK(mock_brake && app.control.brake);
+    }
+    arm_duty_100();
+    uint8_t m[16] = {0}, zero = 0u;
+    put32(m, 0u); CHECK(write_atomic(&app, 260, 4, m) == 0);
+    unsigned z = zero_sets, d = disables;
+    ticks(20);
+    fprintf(stdout, "brake=%d: zero duty sets %u, disables %u\n", brake, zero_sets - z, disables - d);
+    CHECK(app.enabled && app.faults == 0u && applied_pwm == 0);
+    if (brake) CHECK(zero_sets - z == 20u && disables == d);
+    else CHECK(zero_sets == z && disables - d == 20u);
+    CHECK(write_atomic(&app, 64, 1, &zero) == 0);
+    z = zero_sets; d = disables;
+    ticks(5);
+    CHECK(!app.enabled && zero_sets == z && disables - d == 5u);
 }
 
 static void parser_recovery(bool loss, bool skip)
@@ -931,7 +1076,14 @@ int main(int argc, char **argv)
     else if (!strcmp(test, "commit-broadcast-mixed")) commit_broadcast_mixed();
     else if (!strcmp(test, "commit-while-rescued")) commit_while_rescued();
     else if (!strcmp(test, "slow-long-reply")) slow_long_reply();
-    else if (!strcmp(test, "release-18")) release_18();
+    else if (!strcmp(test, "release-19")) release_19();
+    else if (!strcmp(test, "driver-options-1156")) driver_options_1156();
+    else if (!strcmp(test, "driver-options-armed")) driver_options_armed();
+    else if (!strcmp(test, "driver-check-trip")) driver_check_trip();
+    else if (!strcmp(test, "driver-check-off")) driver_check_off();
+    else if (!strcmp(test, "driver-check-trip-armed")) driver_check_trip_armed();
+    else if (!strcmp(test, "driver-brake-on")) driver_brake_tick(true);
+    else if (!strcmp(test, "driver-brake-off")) driver_brake_tick(false);
     else if (!strncmp(test, "boot-precedence-", 16) && test[16] >= '0' && test[16] <= '3' && !test[17])
         boot_precedence((unsigned)(test[16] - '0'));
     else if (!strncmp(test, "rescue-ping-only-", 17) && test[17] >= '0' && test[17] <= '3' && !test[18])

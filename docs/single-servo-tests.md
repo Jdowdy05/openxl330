@@ -41,7 +41,7 @@ A single 20° step under gravity load illustrates the difference. Across all twe
 - **Bus speed:** the stock firmware ran at 57,600 baud because its baud setting lives in its own non-volatile memory, which we did not change. openxl330 ran at 3 Mbaud but replayed the identical goal timeline the stock run received, so the command rate and values were the same.
 - **Stock telemetry timing:** stock telemetry is timestamped when the host read returns, and at 57,600 baud that read takes several milliseconds. The stock lag is therefore overstated by a few ms, and stock step timing is resolved only to about 25 ms.
 - **Step and sweep tests:** in the step and ±30° sweep tests, openxl330 generated its trajectory on board while the stock firmware received goals streamed at about 40 Hz. The sweep gap is therefore partly a command-rate effect. The chirp test above is the like-for-like comparison.
-- **Firmware version:** these measurements used an earlier build of the PD controller, without gear-train compensation, with gains Kp 1.71 / Kd 0.043 (the default gains without compensation). The released firmware adds that compensation.
+- **Firmware version:** these measurements used an earlier build of the PD controller, without gear-train compensation, with gains Kp 3.42 / Kd 0.086 (the same as 0.3.x's Kp 1.71 / Kd 0.043, the default gains without compensation). The released firmware adds that compensation.
 - **Energy:** at stock-matched stiffness openxl330 rises about 25% faster but uses about 20% more energy over the move set; stiffer tunes trade more energy for speed. Energy is V·|duty|·|I| sampled at about 32–40 Hz, which is coarse.
 - **No guarantee:** your servo, load, wiring and gains will give different numbers.
 

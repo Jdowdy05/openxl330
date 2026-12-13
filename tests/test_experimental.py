@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import struct
 import sys
 
@@ -308,6 +309,67 @@ def test_cli_flash_all_shows_the_plan_and_installs(monkeypatch, capsys):
     assert rows == ["2", "3"] and "ID 3 unchanged" in out
 
 
+def running(servo_id, *, baud=APP_BAUD, number=None):
+    """A servo that runs openxl330 firmware at `baud`: the bundled release, or one that reports release `number`."""
+    bundled = images.bundled(images.DEFAULT_RELEASE)
+    rid = None if number is None else dict(bundled.release_id, number=number, abi=6, source_id=1)
+    s = SimServo(servo_id, mode="app", program=bundled.packaged().raw, seed=servo_id, release_id=rid)
+    s.baud = baud
+    return s
+
+
+def skip_note(err):
+    (line,) = [l for l in err.splitlines() if l.startswith("note: flash-all skipped")]
+    return line
+
+
+@pytest.mark.parametrize("json_option", [(), ("--json",)], ids=["table", "json"])
+@pytest.mark.parametrize("fresh", [True, False], ids=["one to install", "nothing to install"])
+def test_cli_flash_all_says_that_a_skipped_servo_may_be_older(monkeypatch, capsys, fresh, json_option):
+    """flash-all reads nothing from a servo it skips, so it cannot say that the servo runs the bundled release. The note
+    names the commands that show it and bring it up to date: both are run here as printed."""
+    old, new = running(4, number=18), stock(5, seed=5)
+    servos = [old, new] if fresh else [old]
+    use_sim(monkeypatch, *servos)
+    n = ("--sim", str(len(servos)))
+    assert main([*n, *json_option, "experimental", "flash-all"]) == 0
+    out, err = capsys.readouterr()
+    note = skip_note(err)
+    assert note.startswith("note: flash-all skipped ID 4, which already runs openxl330 firmware")
+    assert "did not check which release it runs" in note and "older than the bundled one" in note
+    scan, update = re.findall(r"`(openxl330 [^`]*)`", note)
+    assert (scan, update) == ("openxl330 scan --port SIM", "openxl330 update --port SIM --id 4")
+    if json_option:
+        assert [s["id"] for s in json.loads(out)["skipped"]] == [4]
+    assert ("nothing to install" in err) == (not fresh and not json_option)
+
+    assert main([*n, *scan.replace("--port SIM", "").split()[1:]]) == 0
+    assert "FW231 release 18" in capsys.readouterr().out
+    old.release_override = None                           # what the update installs reports its own release
+    assert main([*n, "--json", *update.replace("--port SIM", "").split()[1:]]) == 0
+    assert json.loads(capsys.readouterr().out)["release"] == images.DEFAULT_RELEASE
+
+
+def test_cli_flash_all_note_for_several_skipped_servos_at_other_rates(monkeypatch, capsys):
+    """`update` works at 1 Mbaud and a plain scan looks there only: the note covers servos at other rates."""
+    use_sim(monkeypatch, running(2), running(3, baud=2_000_000), running(4, baud=2_000_000), running(7, baud=4_000_000))
+    assert main(["--sim", "4", "experimental", "flash-all"]) == 0
+    note = skip_note(capsys.readouterr().err)
+    assert "skipped IDs 2, 3, 4, 7, which already run openxl330 firmware" in note
+    assert "did not check which release they run" in note
+    assert re.findall(r"`(openxl330 [^`]*)`", note) == [
+        "openxl330 scan --port SIM --all-bauds", "openxl330 update --port SIM --id 2",
+        "openxl330 set-baud --port SIM --baud 2000000 --to 1000000",
+        "openxl330 set-baud --port SIM --baud 4000000 --to 1000000"]
+    assert "then the same for IDs 3, 4, 7" in note
+
+
+def test_cli_flash_all_prints_no_skip_note_when_nothing_was_skipped(monkeypatch, capsys):
+    use_sim(monkeypatch, stock(5, seed=5))
+    assert main(["--sim", "1", "experimental", "flash-all"]) == 0
+    assert "flash-all skipped" not in capsys.readouterr().err
+
+
 def test_cli_flash_all_needs_a_confirmation_outside_a_terminal(monkeypatch, capsys):
     a, b = stock(2, seed=2), stock(3, seed=3)
     port = SimPort([a, b])
@@ -449,7 +511,12 @@ def test_restore_bauds_are_the_ones_the_adapters_reach(sim_bus, records):
 
 def test_prepare_advice_names_the_nv_id_for_the_way_back():
     lines = X._wizard_steps("P", 7, "rec.json", 3).splitlines()
-    assert "  openxl330 recover --port P --id 3 --loader-fresh" in lines and any("stock ID 3, not 7" in l for l in lines)
+    assert "  openxl330 recover --port P --id 3 --loader-fresh" in lines
+    # an ID from set-id survives when the install does not erase the settings page
+    (says,) = [line for line in lines if "stock ID 3" in line]
+    assert "or at ID 7 if set-id gave it that ID and the settings page survives" in says
+    assert lines.index("  openxl330 scan --port P") > lines.index("  openxl330 recover --port P --id 3 --loader-fresh")
+    assert not any("scan" in line or "set-id" in line for line in X._wizard_steps("P", 3, "rec.json", 3).splitlines())
 
 
 def test_cli_uninstall_needs_a_confirmation_outside_a_terminal(monkeypatch, capsys, records):
@@ -480,3 +547,39 @@ def test_uninstall_prepare_refuses_an_untested_stock_bystander_at_57600(sim_bus,
     wire, port = sim_bus([ours, old], APP_BAUD)
     X.uninstall_prepare(wire, servo_id=2, allow_untested=True, records=records)
     assert ours.mode == "loader" and old.mode == "stock"
+
+
+# ---------------------------------------------------------------------------------------- messages
+def test_experimental_notes_name_the_six_servo_arm():
+    from openxl330 import cli
+    assert "two XL330-M288" not in cli.EXPERIMENTAL_NOTE
+    assert "two XL330-M288" not in X.__doc__.split("The evidence")[0]
+    assert "six-servo" in cli.EXPERIMENTAL_NOTE and "six-servo arm" in X.__doc__
+
+
+def test_cli_experimental_help_names_the_six_servo_arm(capsys):
+    main(["experimental", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "two XL330-M288" not in text and "six-servo XL330-M288 arm" in text
+
+
+def test_flash_all_plan_gives_the_57600_remedy_once_for_several_servos(sim_bus, records):
+    wire, port = sim_bus([stock(2, seed=1, version=53), stock(3, seed=2, version=52), stock(4, seed=3, version=52)],
+                         LOADER_BAUD)
+    with pytest.raises(InstallError) as e:
+        X.flash_all(wire, confirm=YES, records=records)
+    text = str(e.value)
+    assert "IDs 3, 4" in text and text.count("Firmware Update") == 1 and text.count("allow_untested=True") == 1
+    assert f9_frames(port) == []
+
+
+def test_flash_all_plan_names_one_servo_naturally(sim_bus, records):
+    wire, _ = sim_bus([stock(2, seed=1, version=53), stock(3, seed=2, version=52)], LOADER_BAUD)
+    with pytest.raises(InstallError) as e:
+        X.flash_all(wire, confirm=YES, records=records)
+    assert "ID 3 (stock V52 at 57600 baud)" in str(e.value) and "IDs 3" not in str(e.value)
+
+
+def test_uninstall_next_steps_say_wizard_may_preselect_another_adapter():
+    text = X._wizard_steps("/dev/ttyUSB9", 7, "rec.json", 3)
+    assert "this adapter (Wizard may preselect another adapter: pick /dev/ttyUSB9)." in text

@@ -11,7 +11,7 @@
 # Every file except nv_read.c is built -Os. DAQ=1 / TUNE2=1 / DIAG860=1 put back the DAQ ring (1536/840/600), the live tunings 336/340 and read
 # 860, all off in the performance images (the openxl330 host library does not use them; LOG=1 turns on the DAQ ring and read 860, not 336/340).
 # IDLOG=0: leaves out the settings log (set ID 1144, saved baud 1148), so the image may use its page, 0x0800D800.
-# With COMP=1 and the other defaults, LAB=1, BAM=1, DAQ=1, DIAG860=1 and LOG=1 each fit only with IDLOG=0.
+# With COMP=1 and the other defaults, LAB=1, BAM=1, DAQ=1, TUNE2=1, DIAG860=1 and LOG=1 each fit only with IDLOG=0.
 # GEAR=77 (with COMP=1): the XL330-M077 BETA PD-comp image into build/role-1-comp-m077 (constants scaled
 # from the M288, not measured; accepts only stock model 1190). Default GEAR=288 (XL330-M288).
 # LOG=1 (openxl330 bundles performance + logging images): the logging build = DAQ=1 DIAG860=1

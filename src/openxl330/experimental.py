@@ -6,16 +6,17 @@ Wizard. Opens no port: every function takes a Wire on a port the caller opened.
                                             loader for Dynamixel Wizard's Firmware Recovery
   uninstall_restore(wire, record=path)      after that recovery: write the recorded stock settings, ID and baud back
 
-The evidence is one bench with two XL330-M288 servos:
+The evidence is one bench with two XL330-M288 servos; a six-servo arm has since run both directions with
+releases 16 to 18 (docs/experimental.md, "Evidence and limits"), and not with release 19:
   * a stock V53 servo at 57600 baud (the loader's own baud) sent nothing during another servo's whole loader session
     and kept its control table 0..119 byte for byte, so flash_all lets stock servos with their own IDs stay on the bus
     (from_stock refuses them);
   * Dynamixel Wizard 2.0's Firmware Recovery picked up a servo waiting in the retained loader without a power cycle
     (three times, with the other servo on the bus). It resets the stock settings to factory defaults (ID 1, 57600
     baud) and leaves the factory calibration page untouched.
-Not covered there: more than two servos, stock servos at bauds other than 57600, Wizard on other operating systems,
-and writing back stock settings a user had changed (on the bench they were factory defaults, so only the ID was
-written).
+Not covered by the two-servo bench: more than two servos and stock servos at 1 Mbaud (the six-servo runs have covered
+both), stock servos at other bauds, Wizard on other operating systems, and writing back stock settings a user had
+changed (on the bench they were factory defaults, so only the ID was written).
 
 No stock firmware is shipped, downloaded or read here: Dynamixel Wizard installs it. Each install runs from_stock's
 own steps and checks (install.py); only the census rule differs, and each stock bystander is re-checked after the
@@ -31,15 +32,16 @@ from .errors import BusUncertain, InstallError, InvalidArgument, UnsupportedServ
 from .images import DEFAULT_RELEASE, Release
 from .registers import BUSDIAG, DEVBLOCK, FW231_MARKER, MARKER, STATUS, TORQUE_ENABLE, decode_busdiag, decode_status, \
     parse_devcfg
+from .servo import ids_text
 from .wire import APP_BAUD, LOADER_BAUD
 
 FW231 = install.FW231
-# Where flash_all and uninstall look for servos (each install censuses the same list): every baud a scan can separate
-# (not 9600: a ping reply there outlasts its 3 ms ID slot). A stock servo at 9600 or 4 Mbaud is not seen.
+# Where flash_all and uninstall look for servos (each install censuses the same list). A stock servo at 4.5 Mbaud is not
+# seen.
 CENSUS_BAUDS = install.BYSTANDER_CENSUS_BAUDS
 STOCK_BAUD_INDEX = {9600: 0, 57_600: 1, 115_200: 2, 1_000_000: 3, 2_000_000: 4, 3_000_000: 5, 4_000_000: 6,
                     4_500_000: 7}
-RESTORE_BAUDS = (57_600, 115_200, 1_000_000, 2_000_000, 3_000_000)   # what this package's scans and adapters reach
+RESTORE_BAUDS = (57_600, 115_200, 1_000_000, 2_000_000, 3_000_000)   # the stock start-up rates uninstall_restore writes back
 # Stock EEPROM settings written back after Wizard's recovery, as (address, size). ID (7) and baud (8) are written last;
 # 0..6 are read-only or the version, and 13 (protocol type) is left alone: this package speaks Protocol 2.0 only.
 USER_FIELDS = ((9, 1), (10, 1), (11, 1), (12, 1), (20, 4), (24, 4), (31, 1), (32, 2), (34, 2), (36, 2), (38, 2),
@@ -50,20 +52,24 @@ RECORD_NAME = 'uninstall-record.json'
 
 def _wizard_steps(port, servo_id, record, nv_id):
     """What to do next, as lines: prose, then each command on its own line, indented (nothing glued to it). The way back
-    to openxl330 names the NV ID: the bundled image answers there."""
+    to openxl330 names the NV ID: recover looks for the servo there. An ID from set-id survives when the install does
+    not erase its page; the last lines say so when the two IDs differ."""
     record = f'"{record}"' if ' ' in str(record) else record
-    back = ('To keep openxl330 on this servo instead, run:' if nv_id == servo_id else
-            f'To keep openxl330 on this servo instead, run (it will then answer at its stock ID {nv_id}, not {servo_id}):')
+    back, where = 'To keep openxl330 on this servo instead, run:', ()
+    if nv_id != servo_id:
+        where = (f'The servo then answers at its stock ID {nv_id}, or at ID {servo_id} if set-id gave it that ID and '
+                 f'the settings page survives the install. To see which, run:', f'  openxl330 scan --port {port}')
     return '\n'.join((
         f'ID {servo_id} is waiting in the retained ROBOTIS loader. Close this program (and anything else using the '
         f'port), then in ROBOTIS Dynamixel Wizard 2.0 open Tools > Firmware Recovery, choose XL330-M288, the latest '
-        f'firmware and this adapter. No power cycle is needed: Wizard finds the waiting loader. Do not power-cycle the '
+        f'firmware and this adapter (Wizard may preselect another adapter: pick {port}). No power cycle is needed: '
+        f'Wizard finds the waiting loader. Do not power-cycle the '
         f'servos while others are connected: at power-up every servo\'s loader listens, so the recovery could reach '
         f'all of them. The recovery resets the stock settings to factory defaults (ID 1, 57600 baud).',
         'After the recovery, run:',
         f'  openxl330 experimental uninstall-restore --port {port} --record {record}',
         back,
-        f'  openxl330 recover --port {port} --id {nv_id} --loader-fresh'))
+        f'  openxl330 recover --port {port} --id {nv_id} --loader-fresh', *where))
 
 
 # ---------------------------------------------------------------- census and plan
@@ -130,14 +136,15 @@ def plan(censuses, *, allow_untested=False) -> dict:
             stock.append(dict(id=servo_id, baud=baud, firmware=ping['firmware'], untested=untested))
     first = min((s['id'] for s in stock), default=None)   # installed first (ID order): never waits for another
     if not allow_untested:
-        for s in stock:
-            if s['baud'] == LOADER_BAUD and s['id'] != first and (
-                    install.SUPPORTED_MODEL, s['firmware']) not in install.PROVEN_BYSTANDERS:
-                problems.append(f'ID {s["id"]} (stock V{s["firmware"]} at {LOADER_BAUD} baud) would stay on the bus '
-                                f'through the other servos\' loader sessions, which only stock '
-                                f'{install._bystander_versions()} was tested for: update its stock firmware in '
-                                f'Dynamixel Wizard (Firmware Update), or pass allow_untested=True (CLI: '
-                                f'--allow-untested)')
+        waiting = [s for s in stock if s['baud'] == LOADER_BAUD and s['id'] != first and (
+            install.SUPPORTED_MODEL, s['firmware']) not in install.PROVEN_BYSTANDERS]
+        if waiting:
+            names = ', '.join(f'V{v}' for v in sorted({s["firmware"] for s in waiting}))
+            problems.append(f'{ids_text([s["id"] for s in waiting])} (stock {names} at {LOADER_BAUD} baud) would '
+                            f'stay on the bus through the other servos\' loader sessions, which only stock '
+                            f'{install._bystander_versions()} was tested for: update the stock firmware in '
+                            f'Dynamixel Wizard (Firmware Update), or pass allow_untested=True (CLI: '
+                            f'--allow-untested)')
     if problems:
         raise InstallError('flash-all not started (nothing was sent beyond pings): ' + '; '.join(problems), step='plan')
     return dict(stock=stock, fw231=ours)

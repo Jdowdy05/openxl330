@@ -1,0 +1,51 @@
+<!--
+  XL330-M288 servo on fw231-comp2 (fast14 to fast19), MuJoCo 4.0.1 include: the DEFAULT actuator model.
+  openxl330 0.4.0 units: K = 0.1008 N*m/V; booted firmware gains Kp 7.0 N*m/rad, Kd 0.20 N*m*s/rad.
+  SI at the output shaft, gear 1. Joint angle = openxl330's calibrated position in rad.
+
+  A physical dcmotor (armature = rotor inertia, resistance at 22 C, controller = the firmware PD in physical N*m,
+  i.e. rho x the labelled gains, rho = KR / 0.1008) on a joint with gear friction. It needs custom_step.py (or a port
+  of ../reference/xl330_tick.py kernel()) before every 0.5 ms step: that writes the load-dependent gear friction
+  (dof_frictionloss), the firmware's compensation (the ff control) and the housing temperature (dynprm[4]).
+  Without it the joint has no gear friction and no compensation: use xl330_fw231.xml instead.
+
+  Classes: xl330_fw231_custom = nominal (use this); _servo_a, _servo_b, _servo_c, _servo_d = four fitted servos (params.json).
+  Use: <joint class="xl330_fw231_custom" .../>  <dcmotor class="xl330_fw231_custom" joint="..."/>  (ctrl: pos vel ff)
+  Supply voltage: controller[5] (default 5.0 V); starting housing temperature: thermal[5] (custom_step.py sets both).
+  The joint's solreffriction / solimpfriction make the dry friction near-rigid (MuJoCo's default lets a held joint
+  creep and defeats the static friction).
+-->
+<mujoco model="xl330_fw231_custom">
+  <default>
+    <default class="xl330_fw231_custom">
+      <joint frictionloss="0.01" solreffriction="0.001 1" solimpfriction="0.99 0.99 0.001"/>
+      <dcmotor motorconst="0.413723621" resistance="3.67755533" input="pos vel ff"
+               controller="7.81247444 0 0.223213555 0 0 5.0" damping="0.00315931763 0.000116433239 0"
+               armature="0.00138673254" delay="0.0005" nsample="1" thermal="44.663999 0.310497415 0 0.0039 22 25"/>
+    </default>
+    <default class="xl330_fw231_custom_servo_a">
+      <joint frictionloss="0.01" solreffriction="0.001 1" solimpfriction="0.99 0.99 0.001"/>
+      <dcmotor motorconst="0.430112671" resistance="3.74275196" input="pos vel ff"
+               controller="7.98047421 0 0.228013549 0 0 5.0" damping="0.00169888003 0 0"
+               armature="0.0013656062" delay="0.0005" nsample="1" thermal="44.663999 0.310497415 0 0.0039 22 25"/>
+    </default>
+    <default class="xl330_fw231_custom_servo_b">
+      <joint frictionloss="0.01" solreffriction="0.001 1" solimpfriction="0.99 0.99 0.001"/>
+      <dcmotor motorconst="0.416633127" resistance="3.59023895" input="pos vel ff"
+               controller="8.058755 0 0.230250143 0 0 5.0" damping="0.00396599216 0 0"
+               armature="0.00145654965" delay="0.0005" nsample="1" thermal="44.663999 0.310497415 0 0.0039 22 25"/>
+    </default>
+    <default class="xl330_fw231_custom_servo_c">
+      <joint frictionloss="0.01" solreffriction="0.001 1" solimpfriction="0.99 0.99 0.001"/>
+      <dcmotor motorconst="0.406486383" resistance="3.52163364" input="pos vel ff"
+               controller="8.0156609 0 0.229018883 0 0 5.0" damping="0.00363598126 0.000232866477 0"
+               armature="0.00136430043" delay="0.0005" nsample="1" thermal="44.663999 0.310497415 0 0.0039 22 25"/>
+    </default>
+    <default class="xl330_fw231_custom_servo_d">
+      <joint frictionloss="0.01" solreffriction="0.001 1" solimpfriction="0.99 0.99 0.001"/>
+      <dcmotor motorconst="0.403276049" resistance="3.68040758" input="pos vel ff"
+               controller="7.60928798 0 0.217408228 0 0 5.0" damping="0.00363598126 0.00017371775 0"
+               armature="0.00136430043" delay="0.0005" nsample="1" thermal="44.663999 0.310497415 0 0.0039 22 25"/>
+    </default>
+  </default>
+</mujoco>

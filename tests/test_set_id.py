@@ -117,15 +117,16 @@ def test_sim_older_release_has_no_id_log():
 
 def test_sim_install_of_an_image_reaching_the_log_page_erases_it():
     """An image over 38904 B (fast17's logging images, 39220 B) reaches into the log page 0x0800D800..0x0800DFFF; the
-    fast18 images (38148 / 38624 B) end below it and keep the log unless the loader erases the whole region
-    (SimServo.loader_erases_region)."""
+    fast19 performance images (38604 / 38596 B) end below it and keep the log unless the loader erases the whole region
+    (SimServo.loader_erases_region); the fast19 logging images (39088 B) have no settings log and reach into the
+    page."""
     s = fast17_servo(1)
     s.id_log = [4]
     s.flash_write(0x4000, make_fw231_program(size=39220))
     assert s.id_log == []
     g = fast17_servo(5)
     g.id_log = [4]
-    g.flash_write(0x4000, images.Release('fw231-comp2-fast18-log').packaged().raw)   # 38624 B: below the page
+    g.flash_write(0x4000, images.Release('fw231-comp2-fast19-m077').packaged().raw)   # 38600 B: below the page
     assert g.id_log == [4]
     k = fast17_servo(4)
     k.id_log = [4]
@@ -152,10 +153,12 @@ def test_feature_set_id_needs_release_17():
 
 # ------------------------------------------------------------------------------------------------ the recorded run
 import json                                                    # noqa: E402
+from pathlib import Path                                       # noqa: E402
 
 from openxl330 import install                                  # noqa: E402
-from openxl330.errors import CalibrationError, InstallError, NotSupported, Refused  # noqa: E402,F401
-from openxl330.wire import APP_BAUD                            # noqa: E402
+from openxl330.errors import (BusUncertain, CalibrationError, InstallError, NotSupported,  # noqa: E402,F401
+                              Refused)
+from openxl330.wire import APP_BAUD, Wire                      # noqa: E402
 
 
 def bus_of(*sims, calibration=None):
@@ -315,7 +318,7 @@ def test_update_refuses_to_lose_a_logged_id_to_an_older_release(tmp_path):
     s = logged_servo()
     wire, port = make_bus([s])
     with pytest.raises(InstallError) as e:                     # a logging image has no ID log
-        install.update(wire, servo_id=5, release='fw231-comp2-fast18-log', records=tmp_path)
+        install.update(wire, servo_id=5, release='fw231-comp2-fast19-log', records=tmp_path)
     assert 'set-id' in str(e.value) and 'ID 1' in str(e.value) and 'allow_id_change' in str(e.value)
     assert [d for _, d in port.tx_log if len(d) > 7 and d[7] == 0xF9] == [] and s.effective_id() == 5
 
@@ -479,12 +482,387 @@ def test_recover_after_an_interrupted_update_keeps_the_logged_id(tmp_path, keep_
 
 def test_recover_to_a_release_without_an_id_log_says_the_logged_id_is_lost(tmp_path):
     s = logged_servo()
-    wire, _ = interrupted_update(s, tmp_path, images.Release('fw231-comp2-fast18-log'), keep_log=False,
+    wire, _ = interrupted_update(s, tmp_path, images.Release('fw231-comp2-fast19-log'), keep_log=False,
                                  allow_id_change=True)
     s.release_override = None                                 # what boots now is the logging image itself (no log)
     r = install.recover(wire, servo_id=1, records=tmp_path)
     assert r['servo_id'] == 1 and s.effective_id() == 1 and r['logged_id_lost'] == 5
-    assert any('ID 5' in w and 'set-id' in w for w in r['warnings'])
+    (warning,) = [w for w in r['warnings'] if 'ID 5' in w]
+    assert '`openxl330 update --port SIM --id 1 --variant performance`' in warning
+    assert '`openxl330 set-id --port SIM --id 1 --new-id 5`' in warning
+    wire, _ = make_bus([s])                                   # both commands bring the ID back
+    install.update(wire, servo_id=1, variant='performance', records=tmp_path)
+    assert install.set_id(wire, servo_id=1, new_id=5, records=tmp_path)['servo_id'] == 5 and s.effective_id() == 5
+
+
+def fails_in_the_loader(s, start, keep_log=False):
+    """Run `start(wire)` on `s` with one flash byte corrupted: the loader's check fails and the servo stays in the
+    loader. Afterwards the loader writes cleanly and keeps (keep_log) or erases the ID log page. Returns (wire, port) at
+    the loader's rate."""
+    from openxl330.wire import LOADER_BAUD
+    real = type(s).flash_write
+
+    def write(address, data, corrupt=False):
+        data, logged = bytearray(data), list(s.id_log)
+        if corrupt:
+            data[1000] ^= 0xFF
+        real(s, address, bytes(data))
+        if keep_log:
+            s.id_log = logged
+    s.flash_write = lambda address, data: write(address, data, corrupt=True)
+    wire, _ = make_bus([s], LOADER_BAUD if s.mode == 'loader' else 1_000_000)
+    with pytest.raises(InstallError):
+        start(wire)
+    assert s.mode == 'loader'
+    s.flash_write = write
+    return make_bus([s], LOADER_BAUD)
+
+
+def two_failures(s, tmp_path, keep_log=False, servo_id=5, **update):
+    """An update of `s` fails in the loader, and so does the recover that follows. Returns (wire, port, the update's
+    receipt path)."""
+    fails_in_the_loader(s, lambda w: install.update(w, servo_id=servo_id, records=tmp_path, **update), keep_log)
+    (path,) = [p for p in (tmp_path / '_runs').glob('*/receipt.json') if f'update-id{servo_id}' in p.parent.name
+               and json.loads(p.read_text()).get('in_loader')][-1:]
+    wire, port = fails_in_the_loader(s, lambda w: install.recover(w, servo_id=1, records=tmp_path), keep_log)
+    return wire, port, path
+
+
+def pinged(port):
+    return {d[4] for _, d in port.tx_log if len(d) > 7 and d[:4] == b'\xff\xff\xfd\x00' and d[7] == 1}
+
+
+@pytest.mark.parametrize('keep_log', [False, True], ids=['log lost', 'log kept'])
+def test_a_second_recover_keeps_the_logged_id(tmp_path, keep_log):
+    """The record of the first recover does not name the set-id ID; the update that it recovered does."""
+    s = logged_servo(loader_erases_region=not keep_log)
+    wire, port, _ = two_failures(s, tmp_path, keep_log, release=fast17_release())
+    r = install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path)
+    assert r['completed'] and r['servo_id'] == 5 and s.effective_id() == 5 and 'logged_id_lost' not in r
+    assert ('id_reapplied' in [st['step'] for st in r['steps']]) is (not keep_log)
+    assert len(write_frame(port, 1144)) == (0 if keep_log else 1)
+
+
+def test_a_second_recover_to_a_logging_image_says_the_logged_id_is_lost(tmp_path):
+    s = logged_servo()
+    wire, port, _ = two_failures(s, tmp_path, variant='logging', allow_id_change=True)
+    s.release_override = None
+    r = install.recover(wire, servo_id=1, records=tmp_path)
+    assert r['servo_id'] == 1 and s.effective_id() == 1 and r['logged_id_lost'] == 5
+    assert any('ID 5' in w and 'set-id' in w for w in r['warnings']) and not write_frame(port, 1144)
+
+
+def without(*keys):
+    def damage(path):
+        path.write_text(json.dumps({k: v for k, v in json.loads(path.read_text()).items() if k not in keys}))
+    return damage
+
+
+def id_from_the_device_block(path):
+    receipt = json.loads(path.read_text())
+    (step,) = [st for st in receipt['steps'] if st['step'] == 'device_block']
+    step['id_log']['source'] = 'devcfg'
+    path.write_text(json.dumps(receipt))
+
+
+@pytest.mark.parametrize('damage', [Path.unlink, lambda p: p.write_text('{"steps": ['), without('steps'),
+                                    without('fingerprint'), without('run_dir'), id_from_the_device_block],
+                         ids=['missing', 'damaged', 'without its steps', 'without the calibration fingerprint',
+                              'without its folder name', 'names an ID that set-id did not give'])
+def test_a_second_recover_writes_no_id_that_the_records_do_not_prove(tmp_path, damage):
+    s = logged_servo(loader_erases_region=True)
+    wire, port, path = two_failures(s, tmp_path, release=fast17_release())
+    damage(path)
+    r = install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path)
+    assert r['servo_id'] == 1 and s.effective_id() == 1 and 'logged_id_lost' not in r
+    assert not write_frame(port, 1144) and 5 not in pinged(port)
+
+
+def test_a_second_recover_without_a_logged_id_sends_nothing_more(tmp_path):
+    """The same bytes as a recover that knows no earlier run at all."""
+    sent = []
+    for records in (tmp_path / 'chain', tmp_path / 'empty'):
+        s = fast17_servo(1)
+        wire, port, _ = two_failures(s, tmp_path / 'chain' if records.name == 'chain' else tmp_path / 'other',
+                                     servo_id=1, release=fast17_release())
+        r = install.recover(wire, servo_id=1, release=fast17_release(), records=records)
+        assert r['servo_id'] == 1 and bool(r['failed_run']) is (records.name == 'chain')
+        sent.append([d for _, d in port.tx_log])
+    assert sent[0] == sent[1] and not write_frame(port, 1144) and pinged(port) == {1}
+
+
+@pytest.mark.parametrize('failed_recovers', [0, 1])
+def test_recover_never_writes_a_logged_id_to_another_servo(tmp_path, failed_recovers):
+    """Two servos with the stock ID 1. The records name the first one's set-id ID, but the second one is in the loader:
+    its calibration differs, so recover stops before it writes the ID."""
+    first, second = logged_servo(), SimServo(1, mode='app', program=RELEASE.packaged().raw, seed=77, release_id=FAST17)
+    fails_in_the_loader(first, lambda w: install.update(w, servo_id=5, release=fast17_release(), records=tmp_path))
+    second.reset('loader')
+    second.pending_banner = False
+    from openxl330.wire import LOADER_BAUD
+    wire, port = make_bus([second], LOADER_BAUD)
+    fresh = True
+    for _ in range(failed_recovers):
+        wire, port = fails_in_the_loader(second, lambda w: install.recover(w, servo_id=1, loader_fresh=True,
+                                                                           records=tmp_path))
+        fresh = False
+    with pytest.raises(InstallError, match='calibration fingerprint'):
+        install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path, loader_fresh=fresh)
+    assert not write_frame(port, 1144) and second.effective_id() == 1
+
+
+def with_a_spare(s, tmp_path, failed_recovers=0, rates=(1_000_000,), port=SimPort):
+    """The update of logged servo `s` (ID 5) fails, and `failed_recovers` recovers after it. Meanwhile a spare at each
+    of `rates` got ID 5. Returns (wire, port, spares) with `s` in the loader."""
+    from openxl330.wire import LOADER_BAUD
+    fails_in_the_loader(s, lambda w: install.update(w, servo_id=5, release=fast17_release(), records=tmp_path))
+    for _ in range(failed_recovers):
+        fails_in_the_loader(s, lambda w: install.recover(w, servo_id=1, records=tmp_path))
+    spares = [SimServo(9, mode='app', program=RELEASE.packaged().raw, seed=90 + k, release_id=FAST17)
+              for k in range(len(rates))]
+    for spare, rate in zip(spares, rates):
+        spare.id_log, spare.baud = [5], rate
+    port = port([s, *spares])
+    port.baudrate = LOADER_BAUD
+    return Wire(port, clock=port.clock, sleep=port.clock.sleep), port, spares
+
+
+def id_not_given_back(r, wire, port, s, spares, where):
+    """`s` stays at its stock ID 1 at 1 Mbaud, no ID was written, the host is at 1 Mbaud, and the warning names the
+    ID, the rate and the command for a free ID."""
+    assert r['servo_id'] == 1 and s.effective_id() == 1 and r['logged_id_lost'] == 5
+    assert not write_frame(port, 1144) and [x.effective_id() for x in spares] == [5] * len(spares)
+    assert port.baudrate == s.baud == 1_000_000 and not wire.uncertain
+    (warning,) = [w for w in r['warnings'] if 'ID 5' in w]
+    assert where in warning and 'stock ID 1' in warning
+    assert '`openxl330 set-id --port SIM --id 1 --new-id <free ID>`' in warning
+    assert '`openxl330 scan --port SIM --all-bauds`' in warning
+
+
+@pytest.mark.parametrize('failed_recovers', [0, 1], ids=['first recover', 'second recover'])
+@pytest.mark.parametrize('rate,where', [(1_000_000, '1 Mbaud'), (3_000_000, '3 Mbaud'), (115_200, '115200 baud')])
+def test_recover_does_not_write_an_id_that_another_servo_uses_by_now(tmp_path, failed_recovers, rate, where):
+    s = logged_servo(loader_erases_region=True)
+    wire, port, spares = with_a_spare(s, tmp_path, failed_recovers, (rate,))
+    r = install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path)
+    assert r['completed']
+    id_not_given_back(r, wire, port, s, spares, where)
+    assert install.set_id(wire, servo_id=1, new_id=6, records=tmp_path)['servo_id'] == 6
+
+
+@pytest.mark.parametrize('firmware', ['openxl330', 'stock', 'refuses the read'])
+def test_recover_waits_for_its_own_servo_while_another_one_answers_at_the_logged_id(tmp_path, firmware):
+    """The recovered servo needs a moment to start; the one that uses its ID now answers at once."""
+    s = logged_servo(loader_erases_region=True)
+    wire, port, spares = with_a_spare(s, tmp_path)
+    if firmware == 'stock':
+        spares[:] = [SimServo(5, mode='stock', seed=90)]
+        spares[0].clock, spares[0].baud, port.servos[1:] = port.clock, 1_000_000, spares
+    elif firmware == 'refuses the read':
+        answer = spares[0].on_frame
+        spares[0].on_frame = (lambda f, clock: (0, spares[0].status(2)) if f['id'] == 5 and f['instruction'] == 0xA0
+                              else answer(f, clock))
+    real = s.on_frame
+    s.on_frame = lambda f, clock: None if s.mode == 'app' and clock.t < s.boot_t + 0.8 else real(f, clock)
+    r = install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path)
+    assert r['completed']
+    reads = [d for _, d in port.tx_log if len(d) > 7 and d[:5] == b'\xff\xff\xfd\x00\x05' and d[7] == 0xA0]
+    assert bool(reads) is (firmware != 'stock')                # stock firmware has no such read: it is not asked
+    id_not_given_back(r, wire, port, s, spares, '1 Mbaud')
+
+
+def test_an_error_reply_means_that_the_id_is_in_use(tmp_path):
+    s = logged_servo(loader_erases_region=True)
+    wire, port, spares = with_a_spare(s, tmp_path)
+    real = spares[0].on_frame
+    spares[0].on_frame = lambda f, clock: (0, spares[0].status(4)) if f['id'] == 5 else real(f, clock)
+    r = install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path)
+    id_not_given_back(r, wire, port, s, spares, '1 Mbaud')
+
+
+class NoThreeMegabaud(SimPort):
+    """An adapter that cannot run 3 Mbaud (its driver refuses the setting)."""
+    @property
+    def baudrate(self):
+        return self._baud
+
+    @baudrate.setter
+    def baudrate(self, bps):
+        if bps == 3_000_000:
+            raise ValueError('unsupported baud rate')
+        self._baud = bps
+
+
+@pytest.mark.parametrize('rate', [None, 2_000_000, 4_000_000])
+def test_recover_skips_a_rate_that_the_adapter_refuses(tmp_path, rate):
+    """As set_id does: the other rates are still checked, after the refused one too."""
+    s = logged_servo(loader_erases_region=True)
+    wire, port, spares = with_a_spare(s, tmp_path, rates=(rate,) if rate else (), port=NoThreeMegabaud)
+    r = install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path)
+    if rate:
+        id_not_given_back(r, wire, port, s, spares, f'{rate // 1_000_000} Mbaud')
+    else:
+        assert r['completed'] and r['servo_id'] == 5 and s.effective_id() == 5
+    assert port.baudrate == 1_000_000 and not wire.uncertain
+
+
+@pytest.mark.parametrize('failed_recovers', [0, 1], ids=['first recover', 'second recover'])
+def test_a_check_that_fails_half_way_leaves_host_and_servo_at_1_mbaud(tmp_path, failed_recovers):
+    """Two spares share ID 5 at 3 Mbaud: their replies collide, so the check cannot finish."""
+    s = logged_servo(loader_erases_region=True)
+    wire, port, spares = with_a_spare(s, tmp_path, failed_recovers, (3_000_000, 3_000_000))
+    with pytest.raises(InstallError) as e:
+        install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path)
+    assert e.value.step == 'reapply_id' and wire.uncertain
+    for words in ('ID 5', 'stock ID 1', '`openxl330 set-id --port SIM --id 1 --new-id 5`'):
+        assert words in str(e.value), words
+    assert 'update --port SIM --id 1' in e.value.recovery
+    r = json.loads(Path(e.value.receipt).read_text())
+    assert r['logged_id_lost'] == 5 and r['servo_id'] == 1 and not r['completed'] and not r['in_loader']
+    assert not write_frame(port, 1144) and s.effective_id() == 1
+    assert port.baudrate == s.baud == 1_000_000
+
+
+def test_set_id_puts_the_host_back_when_its_check_at_the_other_rates_fails(tmp_path):
+    a, b, c = fast17_servo(1), fast17_servo(5), fast17_servo(5)
+    b.baud = c.baud = 3_000_000
+    c.eeprom[0] ^= 1                                          # two different replies, so they collide
+    wire, port = make_bus([a, b, c])
+    with pytest.raises(BusUncertain):
+        install.set_id(wire, servo_id=1, new_id=5, records=tmp_path)
+    assert port.baudrate == 1_000_000 and not write_frame(port, 1144)
+
+
+def back_in_the_loader(s):
+    """`s` was power-cycled into the loader, without a run that recorded it, and its log page is erased next time."""
+    from openxl330.wire import LOADER_BAUD
+    s.reset('loader')
+    s.pending_banner = False
+    s.loader_erases_region = True
+    return make_bus([s], LOADER_BAUD)
+
+
+@pytest.mark.parametrize('again', [0, 1], ids=['first recover', 'second recover'])
+@pytest.mark.parametrize('named', ['newest run', '--receipt', 'a copy of the receipt'])
+@pytest.mark.parametrize('new_id', [None, 7], ids=['recovered', 'recovered, then set-id'])
+def test_recover_does_not_bring_back_an_id_from_before_a_later_run(tmp_path, new_id, named, again):
+    """A run that finished files the servo under the ID it answers at (5 or 7), so the newest run for the stock ID 1 is
+    still the old failed update. What that one says about the ID is out of date."""
+    s = logged_servo()
+    wire, _ = fails_in_the_loader(s, lambda w: install.update(w, servo_id=5, release=fast17_release(),
+                                                              records=tmp_path))
+    old = max((tmp_path / '_runs').iterdir()) / 'receipt.json'
+    assert install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path)['servo_id'] == 5
+    if new_id:
+        install.set_id(make_bus([s])[0], servo_id=5, new_id=new_id, records=tmp_path)
+    wire, port = back_in_the_loader(s)
+    copy = tmp_path / 'zz' / 'receipt.json'
+    copy.parent.mkdir()
+    copy.write_text(old.read_text())
+    how = {'newest run': {}, '--receipt': dict(receipt=old), 'a copy of the receipt': dict(receipt=copy)}[named]
+    fresh = True
+    for _ in range(again):
+        wire, port = fails_in_the_loader(s, lambda w: install.recover(w, servo_id=1, loader_fresh=True,
+                                                                      records=tmp_path, **how))
+        how, fresh = {}, False
+    r = install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path, loader_fresh=fresh, **how)
+    assert r['servo_id'] == 1 and s.effective_id() == 1 and 'logged_id_lost' not in r
+    assert not write_frame(port, 1144) and 5 not in pinged(port)
+    assert bool(r['failed_run']) is (again == 1 or named != 'newest run')
+
+
+@pytest.mark.parametrize('named', [False, True], ids=['newest run', '--receipt'])
+def test_recover_uses_nothing_from_a_failed_run_before_a_later_run(tmp_path, named):
+    """The update to the logging image failed and cleared the saved rate; recover put a performance image on instead.
+    Later the servo is in the loader again: the old run decides neither the image nor the warnings, unless the user
+    names its receipt."""
+    s = SimServo(1, mode='app', program=RELEASE.packaged().raw, seed=1)
+    s.id_log, s.baud_log = [5], [4]
+    wire, _ = fails_in_the_loader(s, lambda w: install.update(w, servo_id=5, variant='logging', allow_id_change=True,
+                                                              records=tmp_path))
+    old = max((tmp_path / '_runs').iterdir()) / 'receipt.json'
+    r = install.recover(wire, servo_id=1, release=images.DEFAULT_RELEASE, records=tmp_path)
+    assert r['servo_id'] == 5 and r['saved_baud_lost'] == 2_000_000
+    wire, port = back_in_the_loader(s)
+    r = install.recover(wire, servo_id=1, records=tmp_path, loader_fresh=True, **(dict(receipt=old) if named else {}))
+    assert r['completed'] and r['servo_id'] == 1 and 'logged_id_lost' not in r and not write_frame(port, 1144)
+    if named:
+        assert r['failed_run'] and r['release'] == 'fw231-comp2-fast19-log' and r['saved_baud_lost'] == 2_000_000
+    else:
+        assert r['failed_run'] is None and 'expected_fingerprint' not in r
+        assert r['release'] == images.DEFAULT_RELEASE and 'saved_baud_lost' not in r and r['warnings'] == []
+
+
+def test_a_failed_run_before_a_later_run_does_not_stop_the_recover_of_another_servo(tmp_path):
+    """The first servo was recovered to ID 5. A second one, with the same stock ID 1, is in the loader now."""
+    first = logged_servo()
+    wire, _ = fails_in_the_loader(first, lambda w: install.update(w, servo_id=5, release=fast17_release(),
+                                                                  records=tmp_path))
+    install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path)
+    second = SimServo(1, mode='app', program=RELEASE.packaged().raw, seed=77, release_id=FAST17)
+    wire, port = back_in_the_loader(second)
+    r = install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path, loader_fresh=True)
+    assert r['servo_id'] == 1 and r['failed_run'] is None and not write_frame(port, 1144)
+
+
+def test_the_way_back_from_uninstall_uses_nothing_from_an_older_failed_run(tmp_path):
+    """uninstall files its receipt under the set-id ID and prints `recover --id <stock ID>`."""
+    from openxl330 import experimental
+    s = SimServo(1, mode='app', program=RELEASE.packaged().raw, seed=1)
+    s.id_log = [5]
+    wire, _ = fails_in_the_loader(s, lambda w: install.update(w, servo_id=5, variant='logging', allow_id_change=True,
+                                                              records=tmp_path))
+    assert install.recover(wire, servo_id=1, release=images.DEFAULT_RELEASE, records=tmp_path)['servo_id'] == 5
+    out = experimental.uninstall_prepare(make_bus([s])[0], servo_id=5, records=tmp_path)
+    assert '  openxl330 recover --port SIM --id 1 --loader-fresh' in out['next'].splitlines()
+    s.loader_erases_region = True
+    from openxl330.wire import LOADER_BAUD
+    wire, port = make_bus([s], LOADER_BAUD)
+    r = install.recover(wire, servo_id=1, records=tmp_path, loader_fresh=True)
+    assert r['failed_run'] is None and r['release'] == images.DEFAULT_RELEASE and r['servo_id'] == 1
+    assert not write_frame(port, 1144) and r['warnings'] == []
+
+
+@pytest.mark.parametrize('steps', [5, {'step': 'device_block'}, 'device_block', True, None, [5, None, 'x']], ids=repr)
+def test_recover_reads_a_receipt_whose_steps_are_no_list(tmp_path, steps):
+    s = logged_servo(loader_erases_region=True)
+    wire, port = fails_in_the_loader(s, lambda w: install.update(w, servo_id=5, release=fast17_release(),
+                                                                 records=tmp_path))
+    path = max((tmp_path / '_runs').iterdir()) / 'receipt.json'
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), steps=steps)))
+    r = install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path)
+    assert r['completed'] and r['servo_id'] == 1 and not write_frame(port, 1144)
+
+
+@pytest.mark.parametrize('lost', ['receipts', 'history'])
+def test_a_later_run_is_found_in_its_receipt_or_in_the_servos_history(tmp_path, lost):
+    """A receipt can be damaged, and a run that was killed leaves no line in the servo's history."""
+    s = logged_servo()
+    wire, _ = fails_in_the_loader(s, lambda w: install.update(w, servo_id=5, release=fast17_release(),
+                                                              records=tmp_path))
+    install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path)
+    install.set_id(make_bus([s])[0], servo_id=5, new_id=7, records=tmp_path)
+    if lost == 'receipts':
+        for run in sorted((tmp_path / '_runs').iterdir())[1:]:
+            (run / 'receipt.json').write_text('{')
+    else:
+        (history,) = tmp_path.glob('*/history.jsonl')
+        history.write_text('not a record\n{}\n[]\n')
+    wire, port = back_in_the_loader(s)
+    r = install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path, loader_fresh=True)
+    assert r['servo_id'] == 1 and not write_frame(port, 1144) and 5 not in pinged(port)
+
+
+def test_the_newest_failed_update_names_the_logged_id(tmp_path):
+    """ID 5, a failed update and its recover, set-id to 7, then another update and recover that fail: 7 comes back."""
+    s = logged_servo()
+    wire, _, _ = two_failures(s, tmp_path, release=fast17_release())
+    assert install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path)['servo_id'] == 5
+    install.set_id(make_bus([s])[0], servo_id=5, new_id=7, records=tmp_path)
+    s.loader_erases_region = True
+    wire, port, _ = two_failures(s, tmp_path, servo_id=7, release=fast17_release())
+    r = install.recover(wire, servo_id=1, release=fast17_release(), records=tmp_path)
+    assert r['servo_id'] == 7 and s.effective_id() == 7 and 5 not in pinged(port)
 
 
 def timed(port):

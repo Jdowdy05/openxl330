@@ -35,9 +35,9 @@ Dynamixel Wizard's *Firmware Update* cannot remove openxl330 firmware: it report
 
    This finds the recovered servo at ID 1 / 57600 and writes back the recorded settings that differ. Those are return delay, drive mode, operating mode, secondary ID, homing offset, moving threshold, the temperature, voltage, PWM, current, velocity and position limits, startup configuration, PWM slope and shutdown. The protocol type is left alone. Then it writes the ID and the baud: `--stock-baud` if given, else the servo's first stock baud from the record, else 57600. Finally it reads the settings back and compares them.
 
-   It asks for confirmation (`--yes` skips it). It scans the bus first and refuses if no stock XL330-M288 answers at ID 1 / 57600, or if the recorded ID answers anywhere on the bus. When the recorded ID still runs openxl330, the recovery was not done on that servo, and writing the record into another servo would give two servos one ID. `--stock-baud` accepts 57600, 115200, 1M, 2M or 3M, the bauds openxl330 can reach. A first stock baud outside these falls back to 57600; change it in Dynamixel Wizard afterwards if you need it.
+   It asks for confirmation (`--yes` skips it). It scans the bus first and refuses if no stock XL330-M288 answers at ID 1 / 57600, or if the recorded ID answers anywhere on the bus. When the recorded ID still runs openxl330, the recovery was not done on that servo, and writing the record into another servo would give two servos one ID. `--stock-baud` accepts 57600, 115200, 1M, 2M or 3M. A first stock baud outside these falls back to 57600; change it in Dynamixel Wizard afterwards if you need it.
 
-Changed your mind after step 1? The loader is still waiting at its first prompt, so `openxl330 recover --port PORT --id ID --loader-fresh` puts openxl330 back.
+Changed your mind after step 1? The loader is still waiting at its first prompt, so `openxl330 recover --port PORT --id ID --loader-fresh` puts openxl330 back. `ID` is the servo's stock ID, as in the command that step 1 prints. A servo with an ID from `set-id` then answers at its stock ID or at that one; `openxl330 scan --port PORT` shows which.
 
 ## What changes and what is kept
 

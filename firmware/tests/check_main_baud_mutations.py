@@ -5,7 +5,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = (ROOT / 'firmware/main.c').read_text()
 CASES = ['baud-844-rates', 'commit-save', 'commit-errors', 'commit-clear', 'commit-broadcast-mixed'] + \
         [f'boot-precedence-{k}' for k in range(4)] + [f'rescue-ping-only-{k}' for k in range(4)] + \
-        ['commit-while-rescued', 'slow-long-reply', 'release-18', 'set-id', 'set-id-wrp', 'set-id-guards']
+        ['commit-while-rescued', 'slow-long-reply', 'release-19', 'set-id', 'set-id-wrp', 'set-id-guards']
 MUTANTS = {
     'no stall allowance during the send': ('main_stall_allow_us=bus_wire_us(pending_size,baud.current);', 'main_stall_allow_us=0u;'),
     'stall check ignores the allowance': ('>MAIN_STALL_US+main_stall_allow_us)', '>MAIN_STALL_US)'),
@@ -32,8 +32,8 @@ MUTANTS = {
     'read 1148 boot state missing': ('|((uint32_t)baud.boot_state<<24);ok=n==4u;', ';ok=n==4u;'),
     'WRP not reported': ('out[7]=log_wrp;}', 'out[7]=0;}'),
     'WRP registers swapped': ('idlog_wrp(hw_read32(0x4002202cu),hw_read32(0x40022030u))', 'idlog_wrp(hw_read32(0x40022030u),hw_read32(0x4002202cu))'),
-    'release 17': ('#define FW231_RELEASE 18u', '#define FW231_RELEASE 17u'),
-    'ABI 5': ('#define FW231_ABI 6u', '#define FW231_ABI 5u'),
+    'release 18': ('#define FW231_RELEASE 19u', '#define FW231_RELEASE 18u'),   # fast19: release 19 / ABI 7
+    'ABI 6': ('#define FW231_ABI 7u', '#define FW231_ABI 6u'),
 }
 survived = []
 with tempfile.TemporaryDirectory() as tmp:
@@ -42,6 +42,11 @@ with tempfile.TemporaryDirectory() as tmp:
     (tmp / 'tests').mkdir()
     for f in ('test_fw231_main.c', 'run_fw231_main_native.sh'): shutil.copy(ROOT / 'tests' / f, tmp / 'tests' / f)
     (tmp / 'research').symlink_to(ROOT / 'research')
+    # fast19: the unmutated source must pass the cases first (a stale case name fails every run, so every mutant
+    # would count as killed).
+    r = subprocess.run(['sh', str(tmp / 'tests/run_fw231_main_native.sh')] + CASES, capture_output=True, text=True, timeout=900,
+                       env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
+    if r.returncode != 0: sys.exit(f'unmutated main.c fails the saved-baud cases:\n{(r.stdout + r.stderr)[-2000:]}')
     for name, (old, new) in MUTANTS.items():
         if SRC.count(old) != 1: sys.exit(f'mutation anchor not unique: {name}')
         (tmp / 'firmware/main.c').write_text(SRC.replace(old, new))

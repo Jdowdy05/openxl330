@@ -188,10 +188,10 @@ def main() -> int:
     parser.add_argument("--id", type=int, default=1, help="servo ID (default 1)")
     parser.add_argument("--open", type=float, metavar="DEG", help="open jaw position, deg (required with --port)")
     parser.add_argument("--closed", type=float, metavar="DEG", help="closed jaw position, deg (required with --port)")
-    parser.add_argument("--squeeze", type=float, default=0.10, metavar="NM",
-                        help="holding torque, N·m (default 0.10)")
-    parser.add_argument("--kp", type=float, default=1.0, help="proportional gain, N·m/rad (default 1.0)")
-    parser.add_argument("--kd", type=float, default=0.03, help="derivative gain, N·m·s/rad (default 0.03)")
+    parser.add_argument("--squeeze", type=float, default=0.20, metavar="NM",
+                        help="holding torque, N·m (default 0.20)")
+    parser.add_argument("--kp", type=float, default=2.0, help="proportional gain, N·m/rad (default 2.0)")
+    parser.add_argument("--kd", type=float, default=0.06, help="derivative gain, N·m·s/rad (default 0.06)")
     parser.add_argument("--speed", type=float, default=30.0, metavar="DEG_S",
                         help="closing speed, deg/s (default 30)")
     parser.add_argument("--hold", type=float, default=3.0, metavar="S", help="hold time, s (default 3)")
@@ -204,8 +204,8 @@ def main() -> int:
     args.closed = SIM_CLOSED_DEG if args.closed is None else args.closed
     if args.open == args.closed:
         parser.error("--open and --closed must differ")
-    if not (0 < args.kp <= 50 and args.squeeze > 0 and args.speed > 0 and args.hold >= 0):
-        parser.error("use 0 < --kp <= 50, --squeeze > 0, --speed > 0 and --hold >= 0")
+    if not (0 < args.kp <= 100 and args.squeeze > 0 and args.speed > 0 and args.hold >= 0):
+        parser.error("use 0 < --kp <= 100, --squeeze > 0, --speed > 0 and --hold >= 0")
     if args.lever is not None and args.lever <= 0:
         parser.error("--lever must be positive")
 

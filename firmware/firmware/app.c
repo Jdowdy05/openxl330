@@ -21,22 +21,22 @@ __attribute__((unused)) static void p16(uint8_t *p,uint16_t v){p[0]=(uint8_t)v;p
 __attribute__((unused)) static void p32(uint8_t *p,uint32_t v){p16(p,(uint16_t)v);p16(p+2,(uint16_t)(v>>16));}
 /* PD-comp image: the position PD plus gear-train compensation (friction, back-EMF, rotor inertia).
  * The power-up compensation is loaded through the same validated setters as the
- * host writes 324/336/340: friction 85 % (c0 68451, c1 20054, veps 0.05 rad/s), b 0.021375 Nm*s/rad with duty drop
+ * host writes 324/336/340 (values in TU, 1 TU = 2 N*m, joint_control.h): friction 85 % (c0 68451, c1 20054, veps 0.05 rad/s), b 0.021375 TU*s/rad with duty drop
  * 0.006175, rotor-inertia feedback 60 % (J_fb 9040 Q24, fast accel, afilt 2), near-stop inertia gate 0.3 rad/s.
  * High-pass damping is
  * OFF (it resists absolute speed changes, so under PD it pushes past the target as a move stops)
- * and reference-acceleration feed-forward ja = 0.38e-3 kg*m^2 (residual horn-only inertia after
+ * and reference-acceleration feed-forward ja = 0.38e-3 TU*s^2/rad (residual horn-only inertia after
  * 60 % rotor cancellation; a heavier load only under-compensates). Boots OFF; the host writes config (320), arms and sets the gains,
  * and can change or zero any of these live. Only built in when APP_DEFAULT_COMP=1. */
 #if APP_GEAR == 77
 /* XL330-M077 BETA (DERIVED, not measured: docs/M077_BETA.md): the XL330-M288 values scaled by
  * r = 77.5/288.4 = 0.268724: c0 x r (motor-side friction, the low bound: under-compensates if gearbox friction dominates),
  * c1 unchanged, b and b_drop x r^2 (back-EMF/viscous, motor side), J_fb x r^2 (60 % of the reflected rotor), ja = horn
- * 2e-6 + 40 % of the M077 rotor 6.48e-5, veps and the inertia gate x 1/r. Host config: K 0.013544 Nm/V (Q24 227225). */
+ * 2e-6 + 40 % of the M077 rotor 6.48e-5, veps and the inertia gate x 1/r. Host config: K 0.013544 TU/V = 0.027088 N*m/V (word 227225). */
 static const uint32_t app_comp_default[10]={18394u,20054u,101u,469u,12194u,0u,0u,653u,0x102u,JC_COMP_MAGIC};
 static const uint32_t app_comp2_default[4]={29u,73164u,1u,JC_COMP2_MAGIC};
 #else
-static const uint32_t app_comp_default[10]={68451u,20054u,1401u,6375u,3277u,0u,0u,9040u,0x102u,JC_COMP_MAGIC};   /* ja 6375 Q24 = 0.38e-3 kg*m^2 */
+static const uint32_t app_comp_default[10]={68451u,20054u,1401u,6375u,3277u,0u,0u,9040u,0x102u,JC_COMP_MAGIC};   /* ja 6375 Q24 = 0.38e-3 TU*s^2/rad = 0.76e-3 kg*m^2 */
 static const uint32_t app_comp2_default[4]={405u,19661u,1u,JC_COMP2_MAGIC};
 #endif
 #if APP_TUNE2
@@ -291,7 +291,7 @@ uint8_t app_write(void *ctx,uint16_t address,uint16_t size,const uint8_t *data){
  #if APP_DAQ
  if(address==840u){if(size!=4u)return 5;uint32_t d=fw_le32(data);if(d<1u||d>4u)return 4;if(s->enabled)return 7;s->daq_decimation=(uint8_t)d;s->daq_phase=0;s->ring_head=s->ring_count=0;return 0;}
  #endif
- /* 260 open-loop duty; fast16 264 output torque through the gear-train compensation, 268 raw motor torque (Nm Q24, any
+ /* 260 open-loop duty; fast16 264 output torque through the gear-train compensation, 268 raw motor torque (TU Q24 = N*m Q23, any
   * value: the configured torque limit and the duty saturation apply). Each leaves the other mode; INT32_MIN to any of
   * them leaves both and holds where the shaft is now. */
  {uint32_t m=(uint32_t)address-260u;if(m<=8u&&!(m&3u)){m>>=2;   /* m: 0 duty (260), JC_TAU_COMP (264), JC_TAU_RAW (268) */

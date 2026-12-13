@@ -10,7 +10,7 @@ It has three parts:
 | `openxl330.compat.lerobot` | Hugging Face LeRobot 0.7+ (`SerialMotorsBus`, the deprecated `DynamixelMotorsBus`) | `pip install "openxl330[lerobot]"` |
 | `openxl330.compat.reachy_mini` | the Pollen Robotics Reachy Mini motor-controller API | nothing extra |
 
-It serves only servos running a release this openxl330 bundles (exact image match); any other servo is refused with the `openxl330 update` command to run. This layer is beta. It has been tested against simulated servos and LeRobot's real bus class, not yet on hardware: see [needs hardware validation](#needs-hardware-validation).
+It serves only servos running a release this openxl330 bundles (exact image match); any other servo is refused with the `openxl330 update` command to run. After you upgrade openxl330, update the servos before you run a script that uses this layer. This layer is beta. It has been tested against simulated servos and LeRobot's real bus class. The layer itself has not run on hardware; only the gains it maps to were checked: see [needs hardware validation](#needs-hardware-validation).
 
 ## The stock table
 
@@ -34,7 +34,7 @@ The stock EEPROM settings that the host may change (`Operating_Mode`, `Drive_Mod
 
 Options:
 
-- `gains="mapped"` (default) converts stock `Position_P_Gain`/`Position_D_Gain` into openxl330 N·m/rad and N·m·s/rad gains (see [approximations](#approximated)). On an image with the gear-train cancellation loaded (the bundled default), the mapped Kd is raised to openxl330's default 0.10 N·m·s/rad when it would be lower: the cancellation removes the back-EMF, viscous and most friction damping a stock P-only gain relies on, and a joint with too little Kd rings or oscillates. A larger stock D gain is used as mapped; `gains="native"` keeps openxl330's own tuned defaults (`configure()` defaults: Kp 3.5, Kd 0.10 with the gear-train cancellation) and only stores the stock values for read-back.
+- `gains="mapped"` (default) converts stock `Position_P_Gain`/`Position_D_Gain` into openxl330 N·m/rad and N·m·s/rad gains (see [approximations](#approximated)). On an image with the gear-train cancellation loaded (the bundled default), the mapped Kd is raised to openxl330's default 0.20 N·m·s/rad when it would be lower: the cancellation removes the back-EMF, viscous and most friction damping a stock P-only gain relies on, and a joint with too little Kd rings or oscillates. A larger stock D gain is used as mapped; `gains="native"` keeps openxl330's own tuned defaults (`configure()` defaults: Kp 7.0, Kd 0.20 with the gear-train cancellation) and only stores the stock values for read-back.
 - `supply_v=` is the supply voltage the gain conversion assumes (default 5.0 V). Stock gains act on PWM duty, so the same stock gain is stiffer at a higher supply.
 - `current_position="refuse"` (default) or `"uncapped"`: see [operating mode 5](#unsupported).
 
@@ -105,7 +105,7 @@ Pollen's controller also caps the average motor voltage at 6 V through `Goal_PWM
 ## What maps cleanly
 
 - Identity: `Model_Number` (1200), `ID`, `Baud_Rate` (as the bus runs), `Protocol_Type` 2.
-- `Torque_Enable` (read from the servo's status), `LED` (write), `Hardware_Error_Status` (openxl330 faults as stock bits: voltage → bit 0, temperature → bit 2, sensor → bit 3, timing → bit 4, current → bit 5).
+- `Torque_Enable` (read from the servo's status), `LED` (write), `Hardware_Error_Status` (openxl330 faults as stock bits: voltage → bit 0, temperature → bit 2, sensor → bit 3, timing → bit 4, driver → bit 4, current → bit 5).
 - `Present_Position` (raw counts with `Homing_Offset` and `Drive_Mode` applied), `Present_Velocity`, `Present_Current`, `Present_PWM`, `Present_Input_Voltage`, `Present_Temperature`, `Moving`.
 - `Goal_Position` in modes 3 and 4 (mode 3 clamps to the position limits, like stock), `Goal_PWM` in PWM mode.
 - `Max_Voltage_Limit` and `Temperature_Limit` read the live openxl330 protection limits; the `supply_high` warning sets `Hardware_Error_Status` bit 0 while it lasts.
@@ -114,8 +114,8 @@ Pollen's controller also caps the average motor voltage at 6 V through `Goal_PWM
 
 These conversions use the constants in `openxl330/compat/model.py`, built from openxl330's model table (`openxl330.models`: K, default gains, model numbers):
 
-- **Position gains.** Stock XL330 position control outputs PWM: duty = (P/128) × error in counts / 885, D likewise with P/16 per count/ms. openxl330 gains are torque per angle. The mapping is Kp = (P/128) / 885 × supply × K × 4096/(2π), with K = 0.0504 N·m per volt (openxl330 bench fit) and supply = `supply_v` (5 V by default); Kd uses the same scale with D/16 and a 1 ms rate unit. Stock P400 gives about 0.58 N·m/rad. The D-term rate unit is an assumption.
-- **Goal_Current.** In current mode, mA become an openxl330 torque command through 0.25 N·m/A (openxl330 bench fit; the datasheet stall ratio 0.354 overstates what the motor delivers), with the gear-train compensation. openxl330 commands torque through its actuator model, not by closing a current loop.
+- **Position gains.** Stock XL330 position control outputs PWM: duty = (P/128) × error in counts / 885, D likewise with P/16 per count/ms. openxl330 gains are torque per angle. The mapping is Kp = (P/128) / 885 × supply × K × 4096/(2π), with K = 0.1008 N·m per volt (see [servo models](models.md)) and supply = `supply_v` (5 V by default); Kd uses the same scale with D/16 and a 1 ms rate unit. Stock P400 gives about 1.16 N·m/rad. The D-term rate unit is an assumption.
+- **Goal_Current.** In current mode, mA become an openxl330 torque command through 0.50 N·m/A (openxl330 bench fit; it sits above the datasheet stall ratio of 0.354, probably because the sensed current is the driver's averaged supply current; needs hardware validation), with the gear-train compensation. openxl330 commands torque through its actuator model, not by closing a current loop.
 - **Profile velocity and acceleration.** A nonzero `Profile_Velocity` turns a goal into an openxl330 quintic move whose peak speed matches it (T = 1.875 d / v), lengthened if `Profile_Acceleration` is set (T ≥ √(5.774 d / a)). Stock uses a trapezoid.
 - **Drive_Mode and Homing_Offset.** openxl330 firmware applies the servo's stock EEPROM Homing_Offset and Drive_Mode reverse itself, as stock firmware does, so with no host write the positions are the firmware's own. A host write replaces the EEPROM value, as on stock, and only the difference is applied on the host: a different reverse mirrors positions as 4096 − counts (as the firmware does) and changes the sign of velocity, current, PWM and torque; a different offset shifts them. Drive_Mode bits other than reverse (from a stock EEPROM or written) raise `NotSupported` at `Torque_Enable`.
 - **Bus_Watchdog** becomes openxl330's opt-in command lease with the `hold` action (value × 20 ms).
@@ -141,4 +141,4 @@ Each of these raises `openxl330.NotSupported` (never a silent no-op):
 
 ## Checked on hardware
 
-- **The Kd floor on compensated images** (release 17, six-servo XL330-M288 arm). Mapped stock P 400 and P 800 (Kp 0.58 and 1.16 N·m/rad) with Kd floored at 0.10 N·m·s/rad held and stepped ±10° with no ringing, buzz or limit cycle on the base, elbow and wrist. They are softer than the native gains, as stock gains are: elbow sag at hold 3.6° and 2.0° against 0.75° for the native Kp 3.5, and 10° steps on the unloaded base rose in 370–450 ms and 160 ms against 48–80 ms.
+- **The Kd floor on compensated images** (release 17, six-servo XL330-M288 arm). Mapped stock P 400 and P 800 (Kp 1.16 and 2.32 N·m/rad) with Kd floored at 0.20 N·m·s/rad held and stepped ±10° with no ringing, buzz or limit cycle on the base, elbow and wrist. They are softer than the native gains, as stock gains are: elbow sag at hold 3.6° and 2.0° against 0.75° for the native Kp 7.0, and 10° steps on the unloaded base rose in 370–450 ms and 160 ms against 48–80 ms. (In the units before 0.4.0 the gains read Kp 0.58 and 1.16, Kd 0.10, native Kp 3.5.)

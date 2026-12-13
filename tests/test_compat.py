@@ -64,7 +64,7 @@ def test_model_constants_and_gain_mapping_round_trip():
     with pytest.raises(NotSupported):
         model_for('XC330-T288')
     kp = XL330_M288.kp_from_stock(400)
-    assert 0.4 < kp < 0.8                                   # bench: stock P400 ~ 0.5-0.6 N*m/rad stiffness
+    assert 0.8 < kp < 1.6                                  # bench: stock P400 ~ 1.0-1.2 N*m/rad stiffness (0.4.0 units)
     assert XL330_M288.p_to_stock(kp) == 400
     assert XL330_M288.d_to_stock(XL330_M288.kd_from_stock(600)) == 600
     assert XL330_M288.kp_from_stock(400, supply_v=7.4) > kp  # stock gains act on duty: stiffer at higher supply
@@ -178,7 +178,7 @@ def test_mapped_gains_configure_and_live_update(table, bus):
     servo.set_gains = lambda kp, kd: (calls.append((kp, kd)), orig(kp, kd))
     table.write(1, 'Position_P_Gain', 1600)
     assert calls and math.isclose(calls[0][0], XL330_M288.kp_from_stock(1600))
-    assert math.isclose(calls[0][1], max(XL330_M288.kd_from_stock(400), 0.10))
+    assert math.isclose(calls[0][1], max(XL330_M288.kd_from_stock(400), 0.20))
     assert table.read(1, 'Position_P_Gain') == 1600
 
 

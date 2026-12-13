@@ -2,6 +2,7 @@
 
 #include "observability.h"
 #include "bridge.h"
+#include "driver_check.h"
 #include "hw_io.h"
 #include "platform.h"
 #include "protocol.h"
@@ -38,8 +39,9 @@
 #include "idlog.h"
 /* read 1120 word 0 bits 16-23, the variant: 0 pd, 1 comp (M288 performance), 2 reserved, 3 lab, 4 comp-m077 (M077 BETA
  * performance), 5 comp-log (M288 logging: DAQ=1 DIAG860=1), 6 comp-m077-log (M077 BETA logging). */
-#define FW231_RELEASE 18u
-#define FW231_ABI 6u   /* fast17: write/read 1144 (set ID over the bus); 856 may be read as 32 B (reacquire counters). fast18: 1148, 844 rates */
+#define FW231_RELEASE 19u
+#define FW231_ABI 7u   /* fast17: write/read 1144 (set ID over the bus); 856 may be read as 32 B (reacquire counters). fast18: 1148, 844 rates.
+                        * fast19: write/read 1156 (driver options), fault bit 2048 (APP_FAULT_DRIVER) */
 #ifndef FW_SOURCE_ID
 #define FW_SOURCE_ID 0u
 #endif
@@ -57,6 +59,10 @@
 #define FW231_VARIANT 0u
 #endif
 static app_state app;
+/* fast19 driver options (write/read 1156, RAM, both off at boot): bit 0 brake at
+ * zero, bit 1 the PA12 driver fault check; drv = its counters (ticks with the gate high, PA12 lows, run | longest run << 16). */
+static uint8_t drv_options;
+static drv_check drv;
 /* Protocol parsing is single-foreground/nonreentrant; ISR never touches this plan. */
 _Static_assert(sizeof(app_write_plan)<=DXL_MAX_READ,"foreground plan fits shared scratch");
 static bool loader_requested;
@@ -262,6 +268,8 @@ void TIM16_IRQHandler(void){
  int16_t physical=bridge_applied();int16_t logical=(app.nv_config.drive_mode&1u)?(int16_t)-physical:physical;
  if(has)(void)app_commit(&app,logical,(authorized_zero&&logical==0)|| (permit&&applied));
  trace_tick(start,hw_micros(),angle_us);
+ /* fast19 (1156 bit 1): PA12 is sampled after the output; a trip coasts below, in this tick. */
+ if(drv_options&2u){uint32_t pins=bridge_fault_pins();if(drv_check_tick(&drv,(pins&1u)!=0u,(pins&2u)!=0u))app_fault(&app,APP_FAULT_DRIVER);}
  platform_irq_restore(saved);
  if(APP_DAQ)app_record_applied(&app);if(app.faults)bridge_disable();
  elapsed=hw_micros()-start;uint32_t output_elapsed=start+elapsed-calc_end;
@@ -315,6 +323,7 @@ static uint8_t read_words(uint16_t a,uint16_t n,uint8_t *out){
  case 1148u:v[0]=id_log.value[IDLOG_TYPE_BAUD]|((uint32_t)bus_baud_code(boot_bps)<<8)|((uint32_t)baud_source<<16)|((uint32_t)baud.boot_state<<24);ok=n==4u;break;   /* fast18 */
 #endif
  case 1120u:v[0]=FW231_RELEASE|((uint32_t)FW231_VARIANT<<16)|(FW231_ABI<<24);v[1]=FW_SOURCE_ID;v[2]=v[3]=0u;ok=n==16u;break;   /* release ID */
+ case 1156u:v[0]=drv_options;v[1]=drv.checked;v[2]=drv.lows;v[3]=drv.run|((uint32_t)drv.run_max<<16);ok=n==16u;break;   /* fast19 */
  case 852u:v[0]=deadline.total;v[1]=deadline.window;v[2]=deadline.window_max;v[3]=DEADLINE_MISS_LIMIT|(DEADLINE_WINDOW<<16);ok=n==16u;break;
  case 844u:v[0]=bus_baud_word(&baud);ok=n==4u;break;
  case 1000u:{uint32_t c[PLATFORM_UART_COUNTS];platform_uart_counts(c);
@@ -416,6 +425,11 @@ static uint8_t write_untraced(void *ctx,uint16_t a,uint16_t n,const uint8_t *in)
   return result;
  }
  if(a==844u){if(n!=4u)return 5;return bus_baud_request(&baud,get32(in));}   /* FW231: fast18 any stock rate, also broadcast and while armed; confirm-or-revert */
+ /* fast19 1156 driver options (1 B, OFF only): bit 0 brake at zero (bridge + planner), bit 1 PA12 check (input with pull-up;
+  * stays an input until the next boot). Unknown bits 4. Every write resets the counters. */
+ if(a==1156u){if(n!=1u)return 5;if(in[0]&~3u)return 4;uint32_t irq=platform_irq_save();if(app.enabled){platform_irq_restore(irq);return 7;}
+  bridge_disable();drv_options=in[0];bool on=(in[0]&1u)!=0u;bridge_set_brake(on);app.control.brake=on;if(in[0]&2u)bridge_fault_pin_init();
+  drv=(drv_check){0};platform_irq_restore(irq);return 0;}
  if(a==65u){if(n!=1u)return 5;if(in[0]>1u)return 4;led_done=true;led_on=in[0]!=0u;platform_led(led_on);return 0;}  /* FW231: stock LED */
  if(APP_DIAG860&&a==1080u){if(n!=4u)return 5;uint32_t v=get32(in);   /* fast17: test knob, logging builds */
   if(v>2000u)return 4;reply.gap_min_us=v;return 0;}   /* FW231: chain/segment gap floor in us, RAM only (0 = 40 us default; never below 1 byte) */

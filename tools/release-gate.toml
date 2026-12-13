@@ -79,6 +79,11 @@ patterns = ["/firmware/tests/*.{c,py,sh,txt}", "/firmware/tests/golden_qemu/*.{c
 why = "native firmware tests; the only calibration fixture allowed is the synthetic one and its generator"
 
 [[allow]]
+patterns = ["/actuator-model/*.md", "/actuator-model/*.json", "/actuator-model/mujoco/*.xml",
+            "/actuator-model/mujoco/*.py", "/actuator-model/reference/*.py", "/actuator-model/reference/*.json"]
+why = "copy-only XL330 actuator model: equations, parameters, MuJoCo include files, a standard-library reference and its test vectors; not installed"
+
+[[allow]]
 patterns = ["/tools/release_gate.py", "/tools/release-gate.toml", "/tools/pre-push"]
 why = "this gate, vendored so CI and the pre-push hook can run it (generic patterns only; private lists come from secrets)"
 
@@ -250,16 +255,12 @@ wheel_allow = ["/openxl330/**/*.py", "/openxl330/images/*/firmware.bin", "/openx
 # hatchling always adds .gitignore to the sdist; everything else is pyproject.toml's include list
 sdist_allow = ["/PKG-INFO", "/.gitignore", "/pyproject.toml", "/README.md", "/LICENSE", "/CHANGELOG.md", "/CONTRIBUTING.md",
                "/SECURITY.md", "/THIRD_PARTY_NOTICES.md", "/.gitattributes", "/.github/workflows/ci.yml",
-               "/assets/banner.png", "/docs/*.md", "/docs/*.py", "/examples/*.py", "/src/openxl330/**/*.py",
+               "/assets/banner.png", "/actuator-model/*.md", "/actuator-model/*.json", "/actuator-model/mujoco/*.xml",
+               "/actuator-model/mujoco/*.py", "/actuator-model/reference/*.py", "/actuator-model/reference/*.json",
+               "/docs/*.md", "/docs/*.py", "/examples/*.py", "/src/openxl330/**/*.py",
                "/src/openxl330/images/*/firmware.bin", "/src/openxl330/images/*/firmware.enc",
                "/src/openxl330/images/*/manifest.json", "/tests/*.py", "/tests/golden/protocol_vectors.json"]
 # wheel member prefix -> git tree prefix; '*.dist-info/licenses/<file>' maps to the tree root automatically
 wheel_tree_map = [["openxl330/", "src/openxl330/"]]
 generated = ["/PKG-INFO", "/*.dist-info/{METADATA,WHEEL,RECORD,entry_points.txt}"]
 
-
-[[waiver]]
-detector = "firmware.source"
-patterns = ["/src/openxl330/images/*/manifest.json"]
-contains = "d5bc5b9aa14550334f97356a5522d2ed6a8017a177ddff803f4f24950bbee911"
-why = "comments and names in firmware/ were edited after the release was built; firmware/SOURCES.md gives both tree hashes and the build that reproduces the released images"

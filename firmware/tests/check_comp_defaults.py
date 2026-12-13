@@ -1,5 +1,5 @@
 """Default compensation (app.c): the tuned gear-train values except
-ja = 6375 (reference-accel feed-forward, 0.38e-3 kg m^2) and high-pass damping OFF (kd 0, shift 0).
+ja = 6375 (reference-accel feed-forward, 0.38e-3 TU*s^2/rad = 0.76e-3 kg m^2) and high-pass damping OFF (kd 0, shift 0).
 The XL330-M077 BETA tables (APP_GEAR == 77) are the M288 ones scaled by r = 77.5/288.4 with the rules of
 docs/M077_BETA.md (c0 x r, c1 kept, b and b_drop x r^2, J_fb x r^2, veps and the inertia gate x 1/r,
 ja = horn 2e-6 + 40 % of the M077 rotor, flags and magics kept), each within rounding."""

@@ -40,7 +40,8 @@ if [ "$#" -eq 0 ]; then
         goal-retry-ceiling goal-invalid goal-reference-race watchdog-main-loop-only loader-crc-cached lease-renew-torque lease-renew-other torque-writes-masked trimmed-registers-0 trimmed-registers-1 trimmed-registers-2 trimmed-registers-3 trimmed-registers-4 ping-model set-id set-id-wrp set-id-guards \
         baud-844-rates commit-save commit-errors commit-clear commit-broadcast-mixed boot-precedence-0 boot-precedence-1 \
         boot-precedence-2 boot-precedence-3 rescue-ping-only-0 rescue-ping-only-1 rescue-ping-only-2 rescue-ping-only-3 \
-        commit-while-rescued slow-long-reply release-18
+        commit-while-rescued slow-long-reply release-19 \
+        driver-options-1156 driver-options-armed driver-check-trip driver-check-trip-armed driver-check-off driver-brake-on driver-brake-off
 fi
 for test_case do
     "$build_dir/test_fw231_main" "$test_case"

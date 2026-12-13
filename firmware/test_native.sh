@@ -14,6 +14,8 @@ clang $flags -Ifirmware tests/test_deadline.c firmware/deadline.c -o build/nativ
 clang $flags -Ifirmware tests/test_reference.c firmware/general_reference.c -o build/native/reference;build/native/reference
 clang $flags -Ifirmware tests/test_observability.c firmware/observability.c -o build/native/observability;build/native/observability
 for module in bridge sensing; do clang $flags -Ifirmware tests/test_$module.c firmware/$module.c -o build/native/$module;build/native/$module;done
+# fast19: brake at zero (bridge + planner) and the PA12 driver fault check (driver_check.h), off by default.
+clang $flags -Ifirmware tests/test_driver_options.c firmware/bridge.c firmware/joint_control.c firmware/est32.c -o build/native/driver_options;build/native/driver_options
 for variant in time uart; do case $variant in time) macro=PLATFORM_TIME_TEST;;*) macro=PLATFORM_UART_TEST;;esac;clang $flags -D$macro -Ifirmware tests/test_platform_$variant.c firmware/platform.c firmware/observability.c firmware/bus.c firmware/protocol.c -o build/native/platform-$variant;build/native/platform-$variant;done
 "$PYTHON" -B tests/check_uart_rate_mutations.py   # fast18: UART rate table + scaled transmit limits
 clang $flags -DPLATFORM_UART_TEST -DPLATFORM_DEBUG_MARKS=1 -Ifirmware tests/test_dma_contract.c firmware/platform.c firmware/observability.c firmware/bus.c firmware/protocol.c -o build/native/dma;build/native/dma
@@ -41,6 +43,7 @@ clang $flags -DAPP_ALLOW_MOTOR=1 -DAPP_DEFAULT_COMP=1 -DAPP_GEAR=77 -DAPP_BAM=0 
 clang $flags -Ifirmware tests/test_bus.c firmware/bus.c firmware/protocol.c -o build/native/bus;build/native/bus
 "$PYTHON" -B tests/check_bus_mutations.py
 "$PYTHON" -B tests/check_torque_mutations.py   # fast16: every torque-path mutant must fail the tests
+"$PYTHON" -B tests/check_driver_option_mutations.py   # fast19: brake at zero, PA12 check, 1156
 # FW231: byte-level model of main.c's receive loop + PendSV watcher + tick vs back-to-back Fast Sync Reads
 # The loop without the accounting guard loses the middle row; the loop in main.c must lose nothing.
 # Optimised, UBSan only: ~200k simulated reads. main.c must carry the guard and counters the model mirrors.

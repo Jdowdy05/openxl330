@@ -7,9 +7,9 @@
  *
  *   0 position_counts  i32  same as address 96 (4096 counts per output turn)
  *   4 v_hat            i32  Q16 rad/s, the controller's velocity estimate (same as read 640 word 6)
- *   8 est_tau_motor    i32  Q24 Nm, electromagnetic torque referred to the output shaft:
+ *   8 est_tau_motor    i32  Q24 TU (= N*m Q23; TU joint_control.h), electromagnetic torque referred to the output shaft:
  *                           K*V*d - b(d)*v_hat, d = duty -1..1 (pwm/480), b(d) = B0 - BDROP*|d| (> 0 for |d| <= 1)
- *  12 est_tau_out      i32  Q24 Nm, torque at the horn: tau_motor - J_ROTOR*a_ref - loss, where
+ *  12 est_tau_out      i32  Q24 TU (= N*m Q23), torque at the horn: tau_motor - J_ROTOR*a_ref - loss, where
  *                           loss = s*(C0 + KQ*v_hat^2 + C1*|tau_out|), s = sat(v_hat/VEPS); solved exactly:
  *                           tau_out = t/(1 + s*C1*sign(t)), t = tau_motor - J_ROTOR*a_ref - s*(C0 + KQ*v_hat^2).
  *                           a_ref = the PLANNED acceleration of the running profile (quintic; 0 for a linear one),
@@ -25,8 +25,8 @@
  *
  * Both torques are 0 while OFF. Fixed constants, NOT the live gain / gear-train cancellation settings: retuning or
  * zeroing those does not change it. Constants: the fit to a hardware run (16 constant-speed points
- * + 24 impulse-momentum windows, horn only, J_total 0.92e-3 kg m^2, from a separate pendulum test; constant-speed residual
- * 0.7 mNm rms, impulse error 8 %; 2 servos, <= 50 % duty at constant speed). The supply is the per-tick measured V.
+ * + 24 impulse-momentum windows, horn only, J_total 0.92e-3 TU*s^2/rad, from a separate pendulum test; constant-speed residual
+ * 0.7 mTU rms, impulse error 8 %; 2 servos, <= 50 % duty at constant speed). The supply is the per-tick measured V.
  * Computed by the reader from one tick's coherent snapshot: no control-tick time, PRIMASK only for the copy. */
 #include <stdbool.h>
 #include <stdint.h>
@@ -52,13 +52,13 @@ enum {
     MOTION_V_CLAMP_Q16 = 1 << 22   /* 64 rad/s (M077 no-load 40-48 rad/s) */
 };
 #else
-    MOTION_K_C = 2219,            /* K 0.0620 Nm/V as mV*pwm/4 -> Q24 * 2^8: 0.0620 * 2^24 * 1024 / 480000 = 2219.07 */
-    MOTION_B0_Q16 = 1822,         /* 0.0278 Nm s/rad back-EMF slope at zero duty */
+    MOTION_K_C = 2219,            /* K 0.0620 TU/V (0.1240 N*m/V) as mV*pwm/4 -> Q24 * 2^8: 0.0620*2^24*1024/480000 */
+    MOTION_B0_Q16 = 1822,         /* 0.0278 TU s/rad back-EMF slope at zero duty (all values here in TU, N*m x2) */
     MOTION_BDROP_Q16 = 1665,      /* 0.0254: the slope falls to 0.0024 at full duty */
-    MOTION_KQ_Q24 = 35400,        /* 0.00211 Nm per (rad/s)^2: speed-dependent loss */
-    MOTION_C0_Q24 = 80531,        /* 4.8 mNm load-independent Coulomb */
-    MOTION_C1_Q16 = 23593,        /* 0.36 per Nm transmitted */
-    MOTION_J_Q24 = 15099,         /* 0.90e-3 kg m^2 rotor + gears reflected to the output */
+    MOTION_KQ_Q24 = 35400,        /* 0.00211 TU per (rad/s)^2: speed-dependent loss */
+    MOTION_C0_Q24 = 80531,        /* 4.8 mTU load-independent Coulomb */
+    MOTION_C1_Q16 = 23593,        /* 0.36 per unit transmitted, dimensionless */
+    MOTION_J_Q24 = 15099,         /* 0.90e-3 TU s^2/rad (1.80e-3 kg m^2) rotor + gears at the output */
     MOTION_VEPS_Q16 = 3277,       /* 0.05 rad/s smooth-sign knee (same as the cancellation) */
     MOTION_V_CLAMP_Q16 = 1 << 21  /* 32 rad/s (no-load ~15) */
 };

@@ -9,12 +9,12 @@ Control-table addresses of the FW231 register map, all little-endian:
    256/16 RW  target {i32 counts, u32 duration ticks (2 kHz), u32 profile 0 quintic/1 linear, u32 0}
               profile word is reserved and reads zero
    260/4  W   open-loop duty i32 -480..480 (INT32_MIN = back to PD)
-   264/4  W   torque command (fast16+, ABI 4): output torque at the horn, i32 N*m Q24, through the gear-train
+   264/4  W   torque command (fast16+, ABI 4): output torque at the horn, i32 N*m Q23, through the gear-train
               compensation; 268/4 W the same as motor torque referred to the output, no compensation. INT32_MIN to
               260, 264 or 268 leaves torque or duty mode (the PD then holds where the shaft is). Only the configured
               torque limit and duty saturation apply. OFF and faults clear the mode; a target (256) answers 7 in it.
-   320/48 RW  PD config (OFF only; read back 704/56)   328/8 W live gains {i32 Kp Q16 Nm/rad, i32 Kd Q16 Nm*s/rad}
-   324/40 RW  live compensation   640/64 R snapshot (word 4 commanded output torque Q24,
+   320/48 RW  PD config (OFF only; read back 704/56)   328/8 W live gains {i32 Kp Q15 Nm/rad, i32 Kd Q15 Nm*s/rad}
+   324/40 RW  live compensation   640/64 R snapshot (word 4 commanded output torque Q23,
               word 13 bit 1 duty mode, bits 2-3 torque mode 0 PD / 1 compensated / 2 raw; decode_drive)
    844/4  RW  baud: write 1000000/2000000/3000000 (also broadcast); read = bps | 1 while unconfirmed. Release 18 (ABI 6)
               takes the seven stock rates (BAUD_RATES: 9600 .. 4000000); an accepted write inside the start-up
@@ -50,6 +50,13 @@ Control-table addresses of the FW231 register map, all little-endian:
               block that says 1M) / 1 device block / 2 log, u8 boot state 0 none / 1 waiting / 2 switched / 3 rescued}.
               Start-up rate: log > device block > 1M; when it is not 1M the servo listens at 1 Mbaud for 200 ms first,
               and only a PING to its ID or to 0xFE (or an accepted 844) keeps it there for the power cycle
+   1156/1  W  driver options (fast19+, ABI 7; RAM, both off after every boot): bit 0 brake at zero duty (260 = 0,
+              268 = 0; not 264 = 0; braking current is not in the current reading or the I2t), bit 1 the PA12
+              driver-fault check (51 lows in a row = 25.5 ms latch fault 2048 'driver' and turn the servo OFF; a real
+              driver cut-out has not been seen on hardware). OFF only
+              (7 while armed); 5 for a size other than 1; 4 for bits 2..7. Every accepted write zeroes the counters.
+              R 1156/16 <4I> options, ticks checked, PA12 lows, run | run_max << 16 (decode_driver_status); releases
+              before 19 answer 7 (W) and 4 (R)
    1136/8  R  loader digest (fast12+): {u32 CRC-32 (zlib) of 0x08000000..0x08003FFF, u32 bytes covered}; fast12
               computes it on request (about 13 ms), fast13 and later at boot. From fast12 on, A0 never returns bytes of that
               region
@@ -75,8 +82,8 @@ CLEAR_FAULTS = 126
 MARKER = (208, 16)
 TARGET = (256, 16)
 DUTY = 260
-TORQUE = 264                         # fast16+: output torque at the horn, N*m Q24, compensated
-TORQUE_RAW = 268                     # fast16+: motor torque referred to the output, N*m Q24, no compensation
+TORQUE = 264                         # fast16+: output torque at the horn, N*m Q23, compensated
+TORQUE_RAW = 268                     # fast16+: motor torque referred to the output, N*m Q23, no compensation
 TORQUE_RELEASE = -2 ** 31            # INT32_MIN to 260, 264 or 268: back to the PD, holding where the shaft is
 SNAPSHOT = (640, 64)
 PD_CONFIG = 320
@@ -106,9 +113,14 @@ LAST_RESET = (1112, 12)
 RELEASE_ID = (1120, 16)
 LOADER_DIGEST = (1136, 8)
 SET_ID = (1144, 8)                   # fast17+ (ABI 5): over-the-bus ID change, R: the ID log
-VOLTAGE_PROTECTION = 1152            # fast17: 1 B RW, 1 = upper-voltage trip + >7 V warning on (boot), 0 = off
 SETTINGS = 1148                      # fast18+ (ABI 6): write 8 B, save the start-up rate (encode_save_baud)
 SETTINGS_READ = (SETTINGS, 4)        # the saved rate, the start-up rate and the start-up window (decode_baud_settings)
+VOLTAGE_PROTECTION = 1152            # fast17: 1 B RW, 1 = upper-voltage trip + >7 V warning on (boot), 0 = off
+DRIVER_OPTIONS = 1156                # fast19 (ABI 7): write 1 B, bit 0 brake at zero duty (260 = 0, 268 = 0; not
+                                     # 264 = 0), bit 1 PA12 driver-fault check
+DRIVER_STATUS = (DRIVER_OPTIONS, 16)  # read 16 B: options, ticks checked, PA12 lows, run | run_max << 16
+DRIVER_BRAKE = 1
+DRIVER_FAULT_CHECK = 2
 
 # --- constants ----------------------------------------------------------------------------------------------
 COUNTS_PER_REV = 4096
@@ -119,16 +131,19 @@ MAX_TARGET_COUNTS = ((2 ** 31 - 1) * 4096 + 2047) // 411775
 TICK_HZ = 2000
 MAX_REFERENCE_TICKS = 3037000499     # largest duration whose square fits signed int64
 DUTY_FULL = 480
-K_NM_PER_V = 0.0504            # actuator torque constant, N*m per volt at full duty
+TORQUE_Q = 2 ** 23             # firmware torque words: N*m Q23 (the firmware's torque unit, its Q24 1.0, is 2 N*m)
+GAIN_Q = 2 ** 15               # firmware gain words: N*m/rad and N*m*s/rad, Q15
+K_NM_PER_V = 0.1008            # actuator torque constant, N*m per volt at full duty
+TORQUE_LIMIT = 4.0             # default PD torque limit, N*m
 # Gains for the gear-train-compensated controller: quintic tracking RMS 0.14-1.09 deg, quiet hold.
 # Without the gear-train cancellation these gains buzz at hold.
-KP_COMP, KD_COMP = 3.5, 0.10
-KP_PLAIN, KD_PLAIN = 1.71, 0.043
+KP_COMP, KD_COMP = 7.0, 0.20
+KP_PLAIN, KD_PLAIN = 3.42, 0.086
 FW231_MARKER = b"FW231-PD-BUS"
 MIN_ABI = 2
 
 FAULT_NAMES = {1: 'sensor', 2: 'timeout', 4: 'current', 8: 'voltage', 16: 'temperature', 32: 'timing',
-               64: 'config', 128: 'travel', 256: 'speed', 512: 'daq', 1024: 'energy'}
+               64: 'config', 128: 'travel', 256: 'speed', 512: 'daq', 1024: 'energy', 2048: 'driver'}
 
 # PD config (write 320, OFF only): velocity estimator gains.
 CONFIG_MAGIC = 0x31424450
@@ -159,7 +174,7 @@ RCC_FLAGS = ((1, 'OBL'), (2, 'PIN'), (3, 'POWER'), (4, 'SOFTWARE'), (5, 'IWDG'),
 # read 1120 word 0 bits 16..23, by code: PD without/with gear-train compensation, reserved, lab build, then (release 17+)
 # the compensated PD for the XL330-M077 (beta) and the logging builds (DAQ drain + extra counters) for the XL330-M288
 # and the XL330-M077
-RELEASE_VARIANTS = ('pd', 'comp', 'demo', 'lab', 'comp-m077', 'comp-log', 'comp-m077-log')
+RELEASE_VARIANTS = ('pd', 'comp', 'reserved', 'lab', 'comp-m077', 'comp-log', 'comp-m077-log')
 
 # --- device block (read 1048/32, at DEVCFG_OFFSET in the program; the default one in every bundled image) ---
 # 'XLDC', version 1, ID (0xFF = the stock NV journal ID), start-up baud code (0xFF = 1 Mbaud, 4 = 2M, 5 = 3M), 0xFF,
@@ -225,7 +240,7 @@ def decode_drive(raw):
     write 260), 'torque' (write 264) or 'raw_torque' (write 268); torque_nm = the commanded output torque after the
     configured limit (N*m, hardware direction; the PD's own output in position mode); duty = the applied duty -1..1
     (word 5 high half, hardware direction); from the controller flags (word 9): saturated = the request needed more
-    than full duty, so the motor delivers less than asked (with the default 2 N*m limit this, not the limit, bounds the
+    than full duty, so the motor delivers less than asked (with the default 4 N*m limit this, not the limit, bounds the
     torque), limited = the configured torque limit clipped the request."""
     if len(raw) != SNAPSHOT[1]:
         raise InvalidArgument(f'controller snapshot received {len(raw)} bytes, expected {SNAPSHOT[1]}')
@@ -237,15 +252,15 @@ def decode_drive(raw):
         mode = 'duty'
     applied = struct.unpack_from('<h', raw, 5 * 4 + 2)[0]
     controller = words[9] & 0xFFFF
-    return dict(mode=mode, torque_nm=words[4] / 16777216.0, duty=applied / DUTY_FULL,
+    return dict(mode=mode, torque_nm=words[4] / TORQUE_Q, duty=applied / DUTY_FULL,
                 saturated=bool(controller & JC_SATURATED), limited=bool(controller & JC_LIMITED))
 
 
 def encode_torque(nm):
-    """The 4 bytes of a torque command (264 / 268): N*m as Q24. |nm| must be below 128 (the Q24 range)."""
-    q = round(nm * 16777216)
+    """The 4 bytes of a torque command (264 / 268): N*m as Q23. |nm| must be below 256 (the Q23 range)."""
+    q = round(nm * TORQUE_Q)
     if not -2 ** 31 < q < 2 ** 31:
-        raise InvalidArgument(f'torque {nm!r} N*m: use -128 < torque < 128 (the command is N*m in Q24)')
+        raise InvalidArgument(f'torque {nm!r} N*m: use -256 < torque < 256 (the command is N*m in Q23)')
     return _pack('torque', '<i', q)
 
 
@@ -306,7 +321,7 @@ def decode_reply_timing(raw: bytes) -> dict[str, int]:
 
 
 def decode_motion(raw):
-    """Read 1088 (firmware/motion.h). Torques in Nm (Q24), velocity in rad/s (v_hat, Q16), duty -1..1.
+    """Read 1088 (firmware/motion.h). Torques in Nm (Q23), velocity in rad/s (v_hat, Q16), duty -1..1.
     tau_motor: electromagnetic torque referred to the output, K*V*d - b(d)*v_hat, fixed constants (fit to
     hardware runs).
     tau_out: torque at the horn, tau_motor - J_rotor*a_ref - loss(v, |tau_out|), with a_ref the PLANNED acceleration
@@ -315,15 +330,15 @@ def decode_motion(raw):
     the rotor's inertia torque J_rotor*alpha, and a tracking error shows as J_rotor*(a_ref - a). Unreliable near zero
     speed (stiction, backlash).
     USE tau_out while holding, at slow or steady speed, and on planned (quintic) moves the motor can follow
-    (constant speed within a few mNm at 35 % duty, -24..+14 mNm at 85 %; 450 ms quintic rms 22-27 mNm).
-    NOT during steps, saturated moves (planned acceleration not achieved; 150 ms quintic rms 144-165 mNm) or external
-    pushes in fast motion: there J_rotor*alpha dominates (peaks 0.4-0.8 Nm). Braking (tau_out against v_hat) is
+    (constant speed within a few mNm at 35 % duty, -48..+28 mNm at 85 %; 450 ms quintic rms 44-54 mNm).
+    NOT during steps, saturated moves (planned acceleration not achieved; 150 ms quintic rms 288-330 mNm) or external
+    pushes in fast motion: there J_rotor*alpha dominates (peaks 0.8-1.6 Nm). Braking (tau_out against v_hat) is
     amplified 1/(1 - C1) = 1.56x by the load-dependent loss term.
     current_ma: |I| with the sign of the duty, an approximation (regeneration can reverse it).
     Both torques are 0 while OFF."""
     pos, v, tm, to, cur, pwm = struct.unpack('<iiiihh', raw)
-    return dict(position_counts=pos, velocity_rad_s=v / 65536.0, tau_motor_nm=tm / 16777216.0,
-                tau_out_nm=to / 16777216.0, current_ma=cur, pwm=pwm, duty=pwm / 480.0)
+    return dict(position_counts=pos, velocity_rad_s=v / 65536.0, tau_motor_nm=tm / TORQUE_Q,
+                tau_out_nm=to / TORQUE_Q, current_ma=cur, pwm=pwm, duty=pwm / 480.0)
 
 
 def decode_release_id(raw):
@@ -370,6 +385,23 @@ def encode_save_baud(bps):
     return SAVE_BAUD_MAGIC + bytes([SAVE_BAUD_KIND, code, 0, 0])
 
 
+def encode_driver_options(brake, fault_check):
+    """Write 1156/1 (fast19+): bit 0 brake at zero duty (260 = 0, 268 = 0; not 264 = 0), bit 1 the PA12 driver-fault
+    check."""
+    return bytes([(DRIVER_BRAKE if brake else 0) | (DRIVER_FAULT_CHECK if fault_check else 0)])
+
+
+def decode_driver_status(raw):
+    """Read 1156/16 (fast19+): dict(brake, fault_check = the two options, checked = control ticks checked with the
+    driver gate high since the last write, lows = PA12 low samples among them, run = the current run of lows,
+    run_max = the longest run; 51 in a row latch fault 'driver')."""
+    if len(raw) != 16:
+        raise InvalidArgument(f'driver status is 16 bytes, got {len(raw)}')
+    options, checked, lows, runs = struct.unpack('<4I', raw)
+    return dict(brake=bool(options & DRIVER_BRAKE), fault_check=bool(options & DRIVER_FAULT_CHECK), checked=checked,
+                lows=lows, run=runs & 0xFFFF, run_max=runs >> 16)
+
+
 def decode_baud_settings(raw):
     """Read 1148/4 (fast18+): dict(saved = the saved start-up rate or None, startup = the rate this power cycle started
     at, source = where that came from: 'log' (a saved rate), 'devcfg' (the device block) or 'default' (1 Mbaud; also a
@@ -395,13 +427,13 @@ def decode_lease(raw):
 
 
 # --- the firmware's motion model in floating point, for analysis and the simulator --------------------------
-# Specified: K 0.0620 Nm/V, b0 0.0278, bdrop 0.0254 Nm s/rad, kq 0.00211 Nm/(rad/s)^2, C0 0.0048 Nm, C1 0.36,
-# J_rotor 0.90e-3 kg m^2, knee 0.05 rad/s (fit to hardware runs, horn only, <= 50 % duty at constant speed).
+# Specified: K 0.1240 Nm/V, b0 0.0556, bdrop 0.0508 Nm s/rad, kq 0.00422 Nm/(rad/s)^2, C0 0.0096 Nm, C1 0.36,
+# J_rotor 1.80e-3 kg m^2, knee 0.05 rad/s (fit to hardware runs, horn only, <= 50 % duty at constant speed).
 # Below are the firmware's fixed-point values of those (firmware/motion.h), so this mirror reproduces what
 # the servos report (within the firmware's rounding, a few tens of uNm).
-MOTION_K = 2219 * 480000 / 1024 / 2 ** 24
-MOTION_B0, MOTION_BDROP, MOTION_KQ = 1822 / 65536, 1665 / 65536, 35400 / 2 ** 24
-MOTION_C0, MOTION_C1, MOTION_J_ROTOR, MOTION_VEPS = 80531 / 2 ** 24, 23593 / 65536, 15099 / 2 ** 24, 3277 / 65536
+MOTION_K = 2219 * 480000 / 1024 / TORQUE_Q
+MOTION_B0, MOTION_BDROP, MOTION_KQ = 1822 / GAIN_Q, 1665 / GAIN_Q, 35400 / TORQUE_Q
+MOTION_C0, MOTION_C1, MOTION_J_ROTOR, MOTION_VEPS = 80531 / TORQUE_Q, 23593 / 65536, 15099 / TORQUE_Q, 3277 / 65536
 
 
 def motion_model(pwm, volts, v_rad_s, a_ref_rad_s2=0.0, enabled=True):
@@ -439,13 +471,13 @@ def decode_protections(raw):
 
 
 def encode_comp(words):
-    """Write 324/40: the nine compensation words (c0 Q24, c1 Q16, b Q16, ja Q24, veps Q16, boost Q24, boost ticks,
-    jfb Q24, afilt_shift | fast_accel << 8) and the CMP1 magic. The firmware checks the bounds (error 4)."""
+    """Write 324/40: the nine compensation words (c0 Q23, c1 Q16, b Q15, ja Q23, veps Q16, boost Q23, boost ticks,
+    jfb Q23, afilt_shift | fast_accel << 8) and the CMP1 magic. The firmware checks the bounds (error 4)."""
     return _pack('compensation', '<9iI', *words, COMP_MAGIC)
 
 
 def decode_comp(raw):
-    """Read 324/40: (the nine words encode_comp writes, the compensation torque added at the last tick in N*m Q24)."""
+    """Read 324/40: (the nine words encode_comp writes, the compensation torque added at the last tick in N*m Q23)."""
     *words, torque_q24 = struct.unpack_from('<10i', raw)
     words[6] &= 0xFFFFFFFF
     words[8] &= 0xFFFFFFFF
@@ -456,7 +488,7 @@ def decode_daq_record(raw):
     """One 32-byte DAQ record (app.c app_record), or None for the all-zero fill after the last queued one: t_us (the
     tick's microsecond clock, wraps every 2^32 us), counts (position), qd_q16 / vd_q16 (the reference position, rad Q16
     in the firmware's counts frame, and velocity, rad/s Q16), v_hat_q16 (estimated velocity), torque_q24 (the requested
-    output torque, N*m Q24), command / actual (duty, -480..480), a_hat_q4 (estimated acceleration, rad/s^2 Q4) and
+    output torque, N*m Q23), command / actual (duty, -480..480), a_hat_q4 (estimated acceleration, rad/s^2 Q4) and
     flags (controller bits: 1 quantized, 2 saturated, 4 blanked, 8 limited, 16 driver reject, 32 observation reject,
     64 resync; 0x4000 encoder coast; 0x8000 a fault was latched)."""
     if not any(raw):
@@ -498,9 +530,9 @@ def encode_release_id(number, variant, abi, source_id):
 
 
 def encode_gains(kp, kd):
-    """Write 328/8: live gains, Q16 (N*m/rad, N*m*s/rad)."""
+    """Write 328/8: live gains, Q15 (N*m/rad, N*m*s/rad)."""
     try:
-        q = round(kp * 65536), round(kd * 65536)
+        q = round(kp * GAIN_Q), round(kd * GAIN_Q)
     except (TypeError, ValueError, OverflowError):
         raise InvalidArgument(f'gains kp {kp!r}, kd {kd!r}: use finite numbers') from None
     return _pack('gains', '<ii', *q)
@@ -515,12 +547,12 @@ def encode_lease(ms, action):
     return struct.pack('<III', ms, LEASE_ACTIONS[action], LEASE_MAGIC)
 
 
-def pd_config(kp, kd, token, gain=K_NM_PER_V, limit=2.0):
+def pd_config(kp, kd, token, gain=K_NM_PER_V, limit=TORQUE_LIMIT):
     """Write 320/48 (OFF only). token: non-zero u32 that must differ from the previous accepted one."""
-    if not (0 <= kp <= 50 and 0 <= kd <= 2 and 0 < gain <= 1 and 0 < limit <= 2):
+    if not (0 <= kp <= 100 and 0 <= kd <= 4 and 0 < gain <= 2 and 0 < limit <= 4):
         raise InvalidArgument(f'PD config kp {kp!r}, kd {kd!r}, gain {gain!r}, limit {limit!r}: the firmware accepts '
-                              f'0 <= kp <= 50, 0 <= kd <= 2, 0 < gain <= 1, 0 < limit <= 2')
+                              f'0 <= kp <= 100, 0 <= kd <= 4, 0 < gain <= 2, 0 < limit <= 4')
     if type(token) is not int or not 0 < token < 2**32:
         raise InvalidArgument(f'PD config token {token!r}: use a non-zero 32-bit integer')
-    return struct.pack('<IiiIIIIIiiII', token, round(kp * 65536), round(kd * 65536), round(gain * 2**24),
-                       round(limit * 2**24), *EST_KF30, 0, 16 << 20, 1, CONFIG_MAGIC)
+    return struct.pack('<IiiIIIIIiiII', token, round(kp * GAIN_Q), round(kd * GAIN_Q), round(gain * TORQUE_Q),
+                       round(limit * TORQUE_Q), *EST_KF30, 0, 16 << 20, 1, CONFIG_MAGIC)

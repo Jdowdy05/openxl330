@@ -28,7 +28,7 @@ run comp tests/golden_expected.txt -DAPP_DAQ=0 -DAPP_DIAG860=0
 run comp-log tests/golden_expected_log.txt -DAPP_DAQ=1 -DAPP_DIAG860=1
 run comp-m077 tests/golden_expected_m077.txt -DAPP_GEAR=77 -DAPP_DAQ=0 -DAPP_DIAG860=0
 run comp-m077-log tests/golden_expected_m077_log.txt -DAPP_GEAR=77 -DAPP_DAQ=1 -DAPP_DIAG860=1
-keep='^sensors \|^golden '
+keep='^sensors \|^brake \|^golden '   # fast19: 'brake' (1156 bit 0) is new
 grep -v "$keep" tests/golden_fast16.txt > "$out/f16"; grep -v "$keep" "$out/comp.txt" > "$out/c6"
 cmp -s "$out/f16" "$out/c6" || { echo "comp: a scenario fast17 should not change differs from fast16" >&2; diff "$out/f16" "$out/c6" >&2; exit 1; }
 echo "golden traces: comp == fast16 in the 7 scenarios fast17 does not change by design (sensors: reacquire) PASS"

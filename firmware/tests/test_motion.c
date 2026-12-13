@@ -12,7 +12,7 @@ static unsigned checks, failures;
  * (the constants against the specified values are checked separately). */
 static void reference(int16_t pwm, uint16_t mv_in, int32_t vq, int32_t aq, double *tm, double *to)
 {
-    double K = MOTION_K_C * 480000.0 / 1024.0 / 16777216.0;            /* Nm/V */
+    double K = MOTION_K_C * 480000.0 / 1024.0 / 16777216.0;            /* TU/V */
     double B0 = MOTION_B0_Q16 / 65536.0, BD = MOTION_BDROP_Q16 / 65536.0, KQ = MOTION_KQ_Q24 / 16777216.0;
     double C0 = MOTION_C0_Q24 / 16777216.0, C1 = MOTION_C1_Q16 / 65536.0, J = MOTION_J_Q24 / 16777216.0;
     double VE = MOTION_VEPS_Q16 / 65536.0;
@@ -68,8 +68,8 @@ static void matches_the_reference(void)
         if (em > worst_m) worst_m = em;
         if (eo > worst_o) worst_o = eo;
     }
-    CHECK(worst_m < 2e-5 && worst_o < 5e-5);   /* fixed-point rounding; the model itself fits to 0.7 mNm */
-    printf("motion: 200000 random ticks vs the double model: tau_motor within %.1f uNm, tau_out within %.1f uNm\n", worst_m * 1e6, worst_o * 1e6);
+    CHECK(worst_m < 2e-5 && worst_o < 5e-5);   /* fixed-point rounding; the model itself fits to 0.7 mTU */
+    printf("motion: 200000 random ticks vs the double model: tau_motor within %.1f uTU, tau_out within %.1f uTU\n", worst_m * 1e6, worst_o * 1e6);
 }
 
 static void edges(void)
@@ -80,10 +80,10 @@ static void edges(void)
     motion_torque(&off, &tm, &to); CHECK(tm == 0 && to == 0);
     motion_in still = {0, 0, 0, 240, 5000, 0, true};                      /* v = 0, a = 0: tau_out = tau_motor */
     motion_torque(&still, &tm, &to); CHECK(tm > 0 && to == tm);
-    CHECK(fabs(tm / 16777216.0 - 0.0620 * 5.0 * 0.5) < 1e-4);            /* K*V*d = 0.155 Nm */
+    CHECK(fabs(tm / 16777216.0 - 0.0620 * 5.0 * 0.5) < 1e-4);            /* K*V*d = 0.155 TU */
     motion_in accel = {0, 0, 100 * 65536, 240, 5000, 0, true};           /* planned +100 rad/s^2: J_rotor*a_ref goes to the rotor */
     int32_t tm2; motion_torque(&accel, &tm2, &to);
-    CHECK(fabs((tm2 - to) / 16777216.0 - J * 100.0) < 1e-5);             /* tau_out = tau_motor - 0.09 Nm */
+    CHECK(fabs((tm2 - to) / 16777216.0 - J * 100.0) < 1e-5);             /* tau_out = tau_motor - 0.09 TU */
     motion_in coast = {0, 65536, 0, 0, 5000, 0, true};                    /* duty 0 at +1 rad/s: back-EMF braking */
     motion_torque(&coast, &tm, &to); CHECK(fabs(tm / 16777216.0 + 0.0278) < 1e-5 && to < tm);
     motion_in motoring = {0, 5 * 65536, 0, 300, 5000, 0, true};           /* driving forward: the gears eat some */

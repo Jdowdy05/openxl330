@@ -1,0 +1,339 @@
+{
+ "schema": "openxl330-xl330-actuator/1",
+ "model": "XL330-M288 on fw231-comp2: position (PD) control with the booted gear-train compensation, and OFF (bridge off, coasting). Fitted at 5 V, checked at 6 V; valid at 4.8-6.2 V. The XL330-M077 is not fitted.",
+ "units_note": "SI at the output shaft (rad, rad/s, N*m, kg*m^2, V, ohm, deg C, J/K, K/W), except 'firmware', which is in openxl330 0.4.0's labelled units. MODEL.md defines every symbol.",
+ "supply_v_default": 5.0,
+ "supply_v_valid": [
+  4.8,
+  6.2
+ ],
+ "firmware": {
+  "release": "fw231-comp2, fast14 to fast19 (the same controller), driver options off",
+  "tick_s": 0.0005,
+  "delay_s": 0.0005,
+  "k_nm_per_v": 0.1008,
+  "kp": 7.0,
+  "kd": 0.2,
+  "inertia_ff": 0.0007599592208862305,
+  "compensation": {
+   "friction": 0.008159995079040527,
+   "friction_load": 0.305999755859375,
+   "damping": 0.042755126953125,
+   "damping_drop": 0.012359619140625,
+   "friction_speed": 0.0500030517578125,
+   "inertia_fb": 0.0010776519775390625,
+   "inertia_gate_speed": 0.3000030517578125
+  },
+  "note": "Labelled units of openxl330 0.4.0: one labelled N*m is 2 firmware torque units, and delivers rho = KR / k_nm_per_v physical N*m below the voltage clamp (about 1.12). These are the values fw231-comp2 boots with; set_gains / set_compensation change them."
+ },
+ "joint_friction": {
+  "timeconst": 0.001,
+  "impedance": 0.99,
+  "note": "the dry-friction row's softness (MuJoCo solreffriction 0.001 1, solimpfriction 0.99 0.99 0.001)"
+ },
+ "thermal": {
+  "alpha": 0.0039,
+  "T_ref": 22.0,
+  "RT_w": 37.678876996100605,
+  "R_h": 23.1030640613639,
+  "C_h": 10.773951668762486,
+  "T_amb": 22.0
+ },
+ "units": {
+  "nominal": {
+   "K": 0.4137236206085687,
+   "KR": 0.11249963192009532,
+   "armature": 0.00138673254,
+   "b1": 0.0031593176277174943,
+   "b2": 0.00011643323864413343,
+   "c0": 0.01693872869819133,
+   "c": 0.2569212796659299,
+   "c_drive_mult": 1.4061122696809085,
+   "c0s": 0.010772032931318603,
+   "cs_drive_p": 0.5987103246833034,
+   "cs_drive_n": 0.8378871658224127,
+   "cs_back_p": 0.6576220007927145,
+   "cs_back_n": 0.6302487201277549,
+   "ws": 0.2922868134318752,
+   "d_off": -0.0006301320517258346,
+   "RT_m": 44.66399896620075,
+   "C_m": 0.31049741513152695
+  },
+  "servo_a": {
+   "K": 0.4301126713887322,
+   "KR": 0.11491882856864447,
+   "armature": 0.0013656062,
+   "b1": 0.0016988800290544323,
+   "b2": 0.0,
+   "c0": 0.019155679615551268,
+   "c": 0.28905888452129386,
+   "c_drive_mult": 1.4061122696809085,
+   "c0s": 0.0036285384483778597,
+   "cs_drive_p": 0.638083393118668,
+   "cs_drive_n": 1.0489814753221678,
+   "cs_back_p": 0.7059254581891452,
+   "cs_back_n": 0.6933999320966013,
+   "ws": 0.15727640762509737,
+   "d_off": 0.004045643757871137,
+   "RT_m": 44.66399896620075,
+   "C_m": 0.3104974151315269
+  },
+  "servo_b": {
+   "K": 0.416633127418986,
+   "KR": 0.11604607199503605,
+   "armature": 0.00145654965,
+   "b1": 0.003965992159968045,
+   "b2": 0.0,
+   "c0": 0.02673802581493277,
+   "c": 0.14831132762120583,
+   "c_drive_mult": 1.4061122696809085,
+   "c0s": 0.018253862367554295,
+   "cs_drive_p": 0.5593372562479388,
+   "cs_drive_n": 0.6267928563226577,
+   "cs_back_p": 0.6093185433962837,
+   "cs_back_n": 0.5670975081589086,
+   "ws": 0.3941895902346896,
+   "d_off": -0.00620493486171359,
+   "RT_m": 44.66399896620075,
+   "C_m": 0.3104974151315269
+  },
+  "servo_c": {
+   "K": 0.40648638323133635,
+   "KR": 0.11542551689498803,
+   "armature": 0.00136430043,
+   "b1": 0.003635981264105862,
+   "b2": 0.00023286647728826685,
+   "c0": 0.009185925335376467,
+   "c": 0.3512715703899281,
+   "c_drive_mult": 1.4061122696809085,
+   "c0s": 0.010772032931318603,
+   "cs_drive_p": 0.5987103246833034,
+   "cs_drive_n": 0.8378871658224127,
+   "cs_back_p": 0.6576220007927145,
+   "cs_back_n": 0.6302487201277549,
+   "ws": 0.2922868134318752,
+   "d_off": -0.0006301320517258346,
+   "RT_m": 44.66399896620075,
+   "C_m": 0.3104974151315269
+  },
+  "servo_d": {
+   "K": 0.40327604904021425,
+   "KR": 0.10957374694520261,
+   "armature": 0.00136430043,
+   "b1": 0.003635981264105862,
+   "b2": 0.00017371774971460205,
+   "c0": 0.010237438796243625,
+   "c": 0.3512715703899281,
+   "c_drive_mult": 1.4061122696809085,
+   "c0s": 0.010772032931318603,
+   "cs_drive_p": 0.5987103246833034,
+   "cs_drive_n": 0.8378871658224127,
+   "cs_back_p": 0.6576220007927145,
+   "cs_back_n": 0.6302487201277549,
+   "ws": 0.2922868134318752,
+   "d_off": -0.0006301320517258346,
+   "RT_m": 44.66399896620075,
+   "C_m": 0.3104974151315269
+  }
+ },
+ "unit_note": "nominal = the midrange of four fitted servos (servo_a, servo_b, servo_c, servo_d); use nominal unless you model a specific servo.",
+ "randomization": {
+  "rule": "Per episode and joint: each 'motor' field uniform in its range (the four fitted units' min..max, +-5 % of the midpoint), then the torque-scaled fields times one common factor from torque_scale, then KR times kr_scale (winding warm-up), and supply_v uniform in its range (the supply at the servo). 'friction' fields are factors on a unit's own values (log-uniform unless noted); c0 and c0s share one factor; c_drive_mult is uniform between 1 and the unit's value.",
+  "motor": {
+   "K": [
+    0.3825898680097858,
+    0.44485737320735164
+   ],
+   "KR": [
+    0.10394876534919785,
+    0.1210504984909928
+   ],
+   "armature": [
+    0.0012801257753118508,
+    0.001493339313069333
+   ],
+   "b1": [
+    0.002234055295739098,
+    0.00408457995969589
+   ],
+   "b2": [
+    0.0,
+    0.00023868813922047353
+   ],
+   "delay_s": [
+    0.0,
+    0.001
+   ]
+  },
+  "torque_scale": [
+   0.97,
+   1.03
+  ],
+  "torque_scaled": [
+   "KR",
+   "armature",
+   "b1",
+   "b2"
+  ],
+  "kr_scale": [
+   0.85,
+   1.0
+  ],
+  "supply_v": [
+   4.8,
+   6.2
+  ],
+  "friction": {
+   "c0_and_c0s": [
+    0.5,
+    2.0
+   ],
+   "c": [
+    0.7,
+    1.4
+   ],
+   "cs_each": [
+    0.8,
+    1.25
+   ],
+   "ws": [
+    0.5,
+    2.0
+   ],
+   "c_drive_mult": "uniform [1, unit value]"
+  },
+  "native_fallback": {
+   "c0": [
+    0.008338988900466901,
+    0.02553846849591576
+   ],
+   "c1": [
+    0.1497249249586353,
+    0.36411763437322464
+   ],
+   "fl_eff": [
+    0.0071322945673676546,
+    0.01607636492274734
+   ],
+   "j_eff": [
+    0.0003573777803707958,
+    0.0004608504149220441
+   ],
+   "b1_eff": [
+    0.0,
+    0.0006222941584890113
+   ],
+   "sat_loss": [
+    0.1497249249586353,
+    0.36411763437322464
+   ],
+   "torque_scaled": [
+    "c0",
+    "fl_eff",
+    "j_eff",
+    "b1_eff"
+   ]
+  }
+ },
+ "native_fallback": {
+  "note": "Only for MuJoCo's native include (mujoco/xl330_fw231.xml), which has no load-dependent friction: MODEL.md, 'MuJoCo without the per-step kernel'.",
+  "ja_firmware": 0.0007599592208862305,
+  "units": {
+   "nominal": {
+    "plant": {
+     "K": 0.4137236206085687,
+     "KR": 0.11249963192009532,
+     "b1": 0.0031593176277174943,
+     "b2": 0.00011643323864413343,
+     "c0": 0.01693872869819133,
+     "c1": 0.2569212796659299,
+     "j_rotor": 0.0013867325441905918,
+     "v_supply": 5.1
+    },
+    "effective": {
+     "b1_eff": 0.00030355812609269287,
+     "delay_s": 0.0005,
+     "fl_eff": 0.011604329745057498,
+     "j_eff": 0.00040911409764641995,
+     "sat_loss": 0.2569212796659299
+    }
+   },
+   "servo_a": {
+    "plant": {
+     "K": 0.42417119217692323,
+     "KR": 0.11352663126897623,
+     "b1": 0.002392021177124973,
+     "b2": 0.0,
+     "c0": 0.018423800381859597,
+     "c1": 0.2970600222762739,
+     "j_rotor": 0.0013494624025213804,
+     "v_supply": 5.1
+    },
+    "effective": {
+     "b1_eff": 0.0003035581260926929,
+     "delay_s": 0.0005,
+     "fl_eff": 0.009233554821394372,
+     "j_eff": 0.0004046646038722202,
+     "sat_loss": 0.2970600222762739
+    }
+   },
+   "servo_b": {
+    "plant": {
+     "K": 0.4163745528136616,
+     "KR": 0.11359010152253288,
+     "b1": 0.003926614078310016,
+     "b2": 0.0,
+     "c0": 0.024691532061006195,
+     "c1": 0.16257098894193178,
+     "j_rotor": 0.0014240026858598034,
+     "v_supply": 5.1
+    },
+    "effective": {
+     "b1_eff": 0.0003035581260926929,
+     "delay_s": 0.0005,
+     "fl_eff": 0.015496148435494466,
+     "j_eff": 0.0004270170711757233,
+     "sat_loss": 0.16257098894193178
+    }
+   },
+   "servo_c": {
+    "plant": {
+     "K": 0.40648638323133635,
+     "KR": 0.11542551689498803,
+     "b1": 0.003635981264105862,
+     "b2": 0.00023286647728826685,
+     "c0": 0.009185925335376467,
+     "c1": 0.3512715703899281,
+     "j_rotor": 0.0013643004301152927,
+     "v_supply": 5.1
+    },
+    "effective": {
+     "b1_eff": 0.0006071162521843767,
+     "delay_s": 0.0005,
+     "fl_eff": 0.0077125110546205295,
+     "j_eff": 0.00037783348525311677,
+     "sat_loss": 0.3512715703899281
+    }
+   },
+   "servo_d": {
+    "plant": {
+     "K": 0.40327604904021425,
+     "KR": 0.10957374694520261,
+     "b1": 0.003635981264105862,
+     "b2": 0.00017371774971460205,
+     "c0": 0.010237438796243625,
+     "c1": 0.3512715703899281,
+     "j_rotor": 0.0013643004301152927,
+     "v_supply": 5.1
+    },
+    "effective": {
+     "b1_eff": 1.0090771076736476e-15,
+     "delay_s": 0.0005,
+     "fl_eff": 0.009079699495061721,
+     "j_eff": 0.00044039471003972313,
+     "sat_loss": 0.3512715703899281
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,14 @@
+<mujoco model="xl330_bench_custom_servo_b">
+  <compiler angle="radian"/>
+  <include file="xl330_fw231_custom.xml"/>
+  <option timestep="0.0005" integrator="implicitfast" gravity="0 0 -9.80665"/>
+  <worldbody>
+    <body name="output">
+      <inertial pos="0 0 -0.0747432276" mass="0.28923" diaginertia="0.000124202123 0.000124202123 0.000124202123"/>
+      <joint name="servo" class="xl330_fw231_custom_servo_b" type="hinge" axis="0 1 0"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <dcmotor name="servo" class="xl330_fw231_custom_servo_b" joint="servo"/>
+  </actuator>
+</mujoco>

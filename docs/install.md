@@ -27,14 +27,16 @@ Installing openxl330 replaces the stock firmware of an **XL330-M288**. This inst
 
 ## Several servos at once, and going back to stock (experimental)
 
-`openxl330 experimental flash-all` installs on every stock servo of a bus in one run, each keeping its ID. `openxl330 experimental uninstall` and `uninstall-restore` put a servo back on stock firmware through Dynamixel Wizard's Firmware Recovery. Both are experimental. flash-all has installed a six-servo arm from stock; the route back to stock has been tested on a two-servo bench only: see [experimental commands](experimental.md) and [returning to stock firmware](returning-to-stock.md).
+`openxl330 experimental flash-all` installs on every stock servo of a bus in one run, each keeping its ID. `openxl330 experimental uninstall` and `uninstall-restore` put a servo back on stock firmware through Dynamixel Wizard's Firmware Recovery. Both are experimental. Both directions have run on one six-servo arm, with firmware releases 16 to 18 and the other servos connected to the bus: see [experimental commands](experimental.md) and [returning to stock firmware](returning-to-stock.md).
 
 ## Performance and logging images
+
+The bundled release is `fw231-comp2-fast19` (release 19, ABI 7). It was qualified on two pendulum-loaded servos with the project's bench tools (that build differs from the bundled one only in its source-ID bytes: see [firmware/README.md](../firmware/README.md)), and has not yet run on the six-servo arm or through openxl330's own commands (see the README).
 
 Each model has two bundled images. The installer picks the one for the servo's model:
 
 - **performance** (the default): the controller and the bus features, including the ID change over the bus;
-- **logging** (`--variant logging`): adds the 2 kHz data-acquisition drain (register 1536) and extra diagnostic counters. It is meant for system identification and debugging. It has no settings log, so `set-id` and `save-baud` do not work on it. After installing it the servo answers at its stock ID at 1 Mbaud: `update` refuses to drop an ID set with `set-id` unless you pass `--allow-id-change`, and it drops a saved start-up rate with a warning.
+- **logging** (`--variant logging`): adds the 2 kHz data-acquisition drain (register 1536) and extra diagnostic counters. It is meant for system identification and debugging. It has no settings log, so `set-id` and `save-baud` do not work on it. After installing it the servo answers at its stock ID at 1 Mbaud: `update` refuses to drop an ID set with `set-id` unless you pass `--allow-id-change`, and it drops a saved start-up rate with a warning. Both are gone for good: in fast19 the logging images are large enough to overwrite the settings page. Going back to a performance image does not bring the ID or the rate back, so set them again with `set-id` and `save-baud`.
 
 `update` keeps the variant the servo runs unless you pass `--variant`.
 
@@ -87,7 +89,7 @@ The XL330-M077 is supported only as a beta, because its constants are scaled fro
 
 Follow the command printed by the installer and inspect its receipt. Close the original session and isolate the target servo before attaching to the retained loader. The loader responds at 57,600 baud and recovery expects a single loader on the bus.
 
-- If the servo remains in the loader with its prompt already completed, use the printed `openxl330 recover --port PORT --id ID` command. Add `--receipt PATH` to point at the failed run if needed.
+- If the servo remains in the loader with its prompt already completed, use the printed `openxl330 recover --port PORT --id ID` command. Add `--receipt PATH` to point at the failed run if needed. `recover` installs the failed run's image. If you upgraded openxl330 in between and that release is no longer bundled, it installs the bundled image for the same servo model and variant. Without a record of the failed run it installs the XL330-M288 performance image, so add `--release NAME` for an XL330-M077 or a logging servo (`openxl330 version` lists the names).
 - Use `--loader-fresh` when the loader is waiting for its initial prompt. If the error says the prompt was interrupted, follow its guidance about isolating and restarting the target and confirm it entered the loader before using the fresh option.
 - If `recover` itself gets no answer from the loader, its message says what to run instead. If the servo was power-cycled since the failed install, use `openxl330 recover --port PORT --id ID --loader-fresh`. After a failed `--loader-fresh` attempt: if the servo was not power-cycled since the failed install, run `recover` without `--loader-fresh`; if it was power-cycled again or its prompt failed, isolate it, power-cycle it, and run the `--loader-fresh` command again. Otherwise find the servo with `openxl330 scan --port PORT --all-bauds`: a servo that answers there runs the firmware, so use `update`.
 - If the application launch was acknowledged, the installer may ask you to scan at 1 Mbaud or use `update`. An unexpected loader, calibration or firmware verification result can instead require review of the receipt.

@@ -12,7 +12,7 @@ The example reports contact when the closing jaws trail the planned path by θ/2
 
 ## From torque to force
 
-Force ≈ torque / lever arm, from the horn axis to the contact point. For example, kp 1.0 N·m/rad and θ 0.10 rad (5.7°) give 0.10 N·m. At a 40 mm lever arm, that is 0.10 / 0.040 = 2.5 N. Gear friction makes the real force differ.
+Force ≈ torque / lever arm, from the horn axis to the contact point. For example, kp 2.0 N·m/rad and θ 0.10 rad (5.7°) give 0.20 N·m. At a 40 mm lever arm, that is 0.20 / 0.040 = 5 N. Gear friction makes the real force differ.
 
 ## At stall
 
@@ -28,7 +28,7 @@ By default, torque turns OFF when the RMS current exceeds 1.0 A (I²t filter, ti
 
 A trip turns torque OFF and latches the `current` fault. The gripper opens or goes limp, and the object can drop. Clear the fault while torque is OFF (`clear_faults()` or `openxl330 clear`), then `enable()`. Clearing does not reset the I²t filter, so wait about 2 s, or squeeze less, before arming again: under the same load it trips again almost at once.
 
-To change the limit, write register 848 while torque is OFF. It lasts until the next boot; 0 turns the protection off. A higher limit, or none, lets a hard grip last longer but heats the motor faster. The 65 °C protection remains.
+To change the limit, call `servo.set_protections(current_a=...)` while torque is OFF. It lasts until the next boot; 0 turns the protection off. A higher limit, or none, lets a hard grip last longer but heats the motor faster. The 65 °C protection remains.
 
 ## Temperature
 

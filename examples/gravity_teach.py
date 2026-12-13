@@ -8,7 +8,7 @@ then holds the arm wherever you let go. Servos you do not list (a gripper, say) 
     python gravity_teach.py --port /dev/ttyUSB0 --model my_arm.xml --ids 2,3,4 --joints shoulder,elbow,wrist \
         calibrate --joint 2                 # bracket one joint's scale (the others hold in their PD)
     python gravity_teach.py --port /dev/ttyUSB0 --model my_arm.xml --ids 1,2,3,4,5 \
-        --joints base,shoulder,elbow,wrist,roll --scales 0,0.69,0.44,0.40,0.40 teach --seconds 30
+        --joints base,shoulder,elbow,wrist,roll --scales 0,1.38,0.88,0.80,0.80 teach --seconds 30
     python gravity_teach.py --sim 6         # simulated servos and a toy gravity model
 
 Before you run it on hardware:
@@ -16,7 +16,8 @@ Before you run it on hardware:
   (`openxl330 calibrate`) first; the sign of every commanded torque depends on it.
 - Arm every servo first (configure() and enable(), holding a safe pose). Support the arm and keep the power switch
   in reach. Start with one joint at a small scale.
-- Models often overstate gravity: on our arm the real torque was 0.40-0.69 of the URDF's. `calibrate` finds the
+- The real gravity torque differs from the model's: on our arm it was 0.80-1.38 of the URDF's (0.40-0.69 in the torque
+  units before 0.4.0, when the library's N·m was half the physical value). `calibrate` finds the
   scale at which a joint starts to rise and the scale at which it starts to fall; gravity sits between the two.
 - Any error, Ctrl-C, a joint beyond --qlim or faster than --vmax sends every servo back to its PD, holding where it
   is (`release_torque()`), so the arm does not drop.
@@ -117,7 +118,7 @@ def calibrate(group, ids, gravity, args):
                 return True
             if n and n % int(args.dwell * RATE_HZ) == 0:
                 scales[k] = round(scales[k] + step, 3)
-            return not 0.0 <= scales[k] <= 2.0
+            return not 0.0 <= scales[k] <= 4.0
 
         print(name, loop(group, ids, gravity, scales, 60.0, args, active=[args.joint], on_cycle=watch))
         time.sleep(0.5)
@@ -134,7 +135,7 @@ def main(argv=None):
     parser.add_argument("--model", help="MuJoCo-readable model (MJCF or URDF)")
     parser.add_argument("--ids", default="1,2,3", help="servo IDs driven by torque, in model-joint order")
     parser.add_argument("--joints", help="model joint names, one per ID")
-    parser.add_argument("--scales", help="gravity scale per ID (default 0.5 each)")
+    parser.add_argument("--scales", help="gravity scale per ID (default 1.0 each)")
     parser.add_argument("--qlim", type=float, default=1.5, help="release beyond +-QLIM rad")
     parser.add_argument("--vmax", type=float, default=3.0, help="release above VMAX rad/s")
     sub = parser.add_subparsers(dest="mode")
@@ -142,15 +143,15 @@ def main(argv=None):
     teach.add_argument("--seconds", type=float, default=30.0)
     cal = sub.add_parser("calibrate")
     cal.add_argument("--joint", type=int, required=True, help="servo ID to bracket")
-    cal.add_argument("--low", type=float, default=0.45)
-    cal.add_argument("--high", type=float, default=0.95)
-    cal.add_argument("--step", type=float, default=0.03)
+    cal.add_argument("--low", type=float, default=0.9)
+    cal.add_argument("--high", type=float, default=1.9)
+    cal.add_argument("--step", type=float, default=0.06)
     cal.add_argument("--dwell", type=float, default=1.2)
     cal.add_argument("--move", type=float, default=2.0, help="degrees of motion that count as breakaway")
     args = parser.parse_args(argv)
     args.mode = args.mode or "teach"
     ids = [int(x) for x in args.ids.split(",")]
-    scales = [float(x) for x in args.scales.split(",")] if args.scales else [0.5] * len(ids)
+    scales = [float(x) for x in args.scales.split(",")] if args.scales else [1.0] * len(ids)
     if len(scales) != len(ids) or (args.joints and len(args.joints.split(",")) != len(ids)):
         parser.error("give one --scales value and one --joints name per ID")
     if args.mode == "calibrate" and args.joint not in ids:

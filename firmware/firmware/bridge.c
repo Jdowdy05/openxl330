@@ -1,6 +1,7 @@
 /* Own bridge driver for the board's H-bridge wiring:
  * PA11 enable; PB2 direction; TIM1_CCR1 PWM on PA8 (AF2); TIM1 mode/break setup.
- * Zero duty drives the gate low, so the motor coasts.
+ * Zero coasts (gate low) unless brake at zero is on (fast19, write 1156 bit 0): then a zero request keeps the gate high
+ * with CCR1 0, so PWM stays low and both low sides short the motor (STSPIN250: PH is ignored while PWM is low).
  * Ticks are applied as given, with no offset.
  */
 #include "bridge.h"
@@ -18,6 +19,7 @@
 #define BSRR 0x18u
 #define AFRH 0x24u
 #define BRR 0x28u
+#define IDR 0x10u
 #define CR1 0x00u
 #define CR2 0x04u
 #define SMCR 0x08u
@@ -36,6 +38,7 @@
 #define GATE_PIN 0x0800u
 #define PWM_PIN 0x0100u
 #define DIRECTION_PIN 0x0004u
+#define FAULT_PIN 0x1000u                         /* PA12: STSPIN250 EN\FAULT net, driven by PA11 */
 #define MOE 0x8000u
 #define AOE 0x4000u
 #define CEN 1u
@@ -46,6 +49,7 @@ static bool initialized;
 static bool fast_reversal = true;
 void bridge_set_fast_reversal(bool on) { fast_reversal = on; }
 static int16_t applied;
+static bool brake, live;                       /* fast19: brake at zero; live = gate high (driving or braking) */
 static uint32_t faults;
 
 static void modify(uintptr_t address, uint32_t clear_mask, uint32_t set_mask)
@@ -91,6 +95,7 @@ void bridge_disable(void)
 {
     outputs_off();
     applied = 0;
+    live = false;
 }
 
 static uint32_t poll_breaks(void)
@@ -127,6 +132,7 @@ bool bridge_init(void)
     bridge_early_off();
     initialized = false;
     applied = 0;
+    live = false;
     faults = 0u;
     /* Reset only TIM1, preserving other RCC reset/enable bits. */
     modify(RCC + 0x30u, 0u, TIM1_CLOCK);
@@ -174,11 +180,15 @@ bool bridge_set(int16_t signed_high_ticks, uint16_t absolute_cap)
         magnitude > BRIDGE_MAX_HIGH_TICKS || magnitude > absolute_cap) {
         return fail(BRIDGE_FAULT_BAD_REQUEST);
     }
-    if (signed_high_ticks == 0) bridge_disable();
+    if (signed_high_ticks == 0 && !brake) bridge_disable();
     if (!initialized) return fail(BRIDGE_FAULT_NOT_INITIALIZED);
     if (poll_breaks() != 0u) return fail(0u);
-    if (signed_high_ticks == 0) return true;
-    bool reverse = applied != 0 && ((applied < 0) != (signed_high_ticks < 0));
+    if (signed_high_ticks == 0 && !brake) return true;
+    /* fast19: "live" (gate high) is the running state and the present direction is the PB2 latch, so a braking bridge
+     * (live, applied 0) keeps the direction of its last drive. With the brake off, live == (applied != 0) and PB2 ==
+     * sign(applied) by the previous call's readback: fast18's test exactly. A zero never reverses. */
+    bool negative_now = (hw_read32(GPIOB + ODR) & DIRECTION_PIN) != 0u;
+    bool reverse = live && signed_high_ticks != 0 && negative_now != (signed_high_ticks < 0);
     if (reverse && !fast_reversal) {
         /* Legacy blank: caller invokes again on a later control tick; not a fault. */
         bridge_disable();
@@ -196,7 +206,7 @@ bool bridge_set(int16_t signed_high_ticks, uint16_t absolute_cap)
         if (signed_high_ticks < 0) hw_write32(GPIOB + BSRR, DIRECTION_PIN);
         else hw_write32(GPIOB + BRR, DIRECTION_PIN);
         hw_write32(TIM1 + CCR1, magnitude);
-    } else if (applied != 0) {
+    } else if (live) {
         /* Same-sign duty updates use timer preload, never change direction. */
         hw_write32(TIM1 + CCR1, magnitude);
     } else {
@@ -214,17 +224,34 @@ bool bridge_set(int16_t signed_high_ticks, uint16_t absolute_cap)
     if (hw_read32(TIM1 + CCR1) != magnitude ||
         (hw_read32(TIM1 + BDTR) & (MOE | AOE)) != MOE ||
         hw_read32(TIM1 + CCER) != 1u || (hw_read32(TIM1 + CR1) & CEN) == 0u ||
-        (((hw_read32(GPIOB + ODR) & DIRECTION_PIN) != 0u) != (signed_high_ticks < 0))) {
+        (signed_high_ticks != 0 &&
+         ((hw_read32(GPIOB + ODR) & DIRECTION_PIN) != 0u) != (signed_high_ticks < 0))) {
         return fail(BRIDGE_FAULT_READBACK);
     }
     if (poll_breaks() != 0u) return fail(0u);
-    if (applied == 0) hw_write32(GPIOA + BSRR, GATE_PIN); /* final enable action */
+    if (!live) hw_write32(GPIOA + BSRR, GATE_PIN); /* final enable action */
     if ((hw_read32(GPIOA + ODR) & GATE_PIN) == 0u) return fail(BRIDGE_FAULT_READBACK);
     /* Observe faults that arrived during the final gate write, too. Hardware
      * break remains asynchronous; this cannot promise a future fault-free gap. */
     if (poll_breaks() != 0u) return fail(0u);
     applied = signed_high_ticks;
+    live = true;
     return true;
+}
+
+void bridge_set_brake(bool on) { brake = on; }
+
+void bridge_fault_pin_init(void)
+{
+    /* PA12 input with pull-up. Pull first, so the pin never floats. */
+    modify(GPIOA + PUPDR, (uint32_t)3u << 24, (uint32_t)1u << 24);
+    modify(GPIOA + MODER, (uint32_t)3u << 24, 0u);
+}
+
+uint32_t bridge_fault_pins(void)
+{
+    return ((hw_read32(GPIOA + ODR) & GATE_PIN) != 0u ? 1u : 0u) |
+           ((hw_read32(GPIOA + IDR) & FAULT_PIN) == 0u ? 2u : 0u);
 }
 
 int16_t bridge_applied(void)

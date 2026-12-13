@@ -14,7 +14,7 @@ from openxl330 import Bus, Calibration, DAQBatch, images, registers
 from openxl330.errors import InvalidArgument, NotSupported, Refused
 from openxl330.sim import SimPort, SimServo
 
-LOG = images.bundled("fw231-comp2-fast18-log").packaged().raw
+LOG = images.bundled("fw231-comp2-fast19-log").packaged().raw
 
 
 def log_bus(n=1, calibration=None):
@@ -34,7 +34,7 @@ def test_record_decoder_matches_the_firmware_layout():
 def test_only_logging_images_report_the_daq_feature():
     with Bus.simulated(1, variant="logging") as bus:
         info = bus.servo(1).info
-        assert "daq" in info.features and info.release == "fw231-comp2-fast18-log"
+        assert "daq" in info.features and info.release == "fw231-comp2-fast19-log"
     with Bus.simulated(1) as bus:
         assert "daq" not in bus.servo(1).info.features
 

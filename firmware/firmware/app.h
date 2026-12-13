@@ -54,7 +54,7 @@
 #endif
 #define APP_RING_RECORDS 32u
 #define APP_RECORD_BYTES 32u
-enum { APP_FAULT_SENSOR=1u,APP_FAULT_TIMEOUT=2u,APP_FAULT_CURRENT=4u,APP_FAULT_VOLTAGE=8u,APP_FAULT_TEMPERATURE=16u,APP_FAULT_TIMING=32u,APP_FAULT_CONFIG=64u,APP_FAULT_TRAVEL=128u,APP_FAULT_SPEED=256u,APP_FAULT_DAQ=512u,APP_FAULT_ENERGY=1024u };
+enum { APP_FAULT_SENSOR=1u,APP_FAULT_TIMEOUT=2u,APP_FAULT_CURRENT=4u,APP_FAULT_VOLTAGE=8u,APP_FAULT_TEMPERATURE=16u,APP_FAULT_TIMING=32u,APP_FAULT_CONFIG=64u,APP_FAULT_TRAVEL=128u,APP_FAULT_SPEED=256u,APP_FAULT_DAQ=512u,APP_FAULT_ENERGY=1024u,APP_FAULT_DRIVER=2048u };   /* fast19: DRIVER = PA12 check (1156 bit 1) */
 typedef struct {uint32_t t;int32_t counts,qd,vd,v_hat,torque;int16_t command,actual,a_hat_q4;uint16_t flags;} app_record;
 typedef struct {int32_t center_counts,center_q16;uint32_t tick,stride;uint8_t kind;bool selected,running,released,reserved,first;} app_bam;
 typedef struct {int32_t counts,fraction;uint32_t time;uint16_t raw;uint8_t ticks;bool ready;} app_speed_guard;

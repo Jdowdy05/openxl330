@@ -58,7 +58,9 @@ jobs:
           base=(--base HEAD)                                     # dispatch: tree + distributions
           if [ "$EVENT" = "pull_request" ]; then base=(--base "origin/$BASE_REF"); fi
           if [ "$EVENT" = "push" ]; then
-            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            # After a force push the old tip is not in the clone: scan the whole history instead.
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+                && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
               base=(--base "$BEFORE")
             else
               base=(--full-history)

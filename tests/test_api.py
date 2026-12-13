@@ -26,7 +26,7 @@ from openxl330.wire import Wire
 
 RELEASE = images.Release(images.DEFAULT_RELEASE)
 ALL_FEATURES = frozenset({"motion", "fast_sync_read", "last_reset", "release_id", "torque_command", "set_id",
-                          "seven_rates", "saved_baud"})
+                          "seven_rates", "saved_baud", "driver_options"})
 
 
 @pytest.fixture(autouse=True)
@@ -114,7 +114,7 @@ def writes_to(port, address):
 
 # ---------------------------------------------------------------------------------------------- package surface
 def test_package_exports():
-    assert openxl330.__version__ == "0.3.0"
+    assert openxl330.__version__ == "0.4.0"
     for name in ("Bus", "Servo", "Group", "State", "Status", "ServoInfo", "Calibration", "Error", "InvalidArgument",
                  "Refused", "BusUncertain", "NoReply", "Rejected", "NotSupported", "NotEnabled", "Faulted",
                  "InstallError", "UntestedServo", "UnsupportedServo", "NoServosFound", "CalibrationError",
@@ -380,13 +380,13 @@ def test_set_gains_duty_led_and_clear_faults():
     bus = bus_on(servos, calibration=cal)
     s1, s2 = bus.servo(1), bus.servo(2)
     with pytest.raises(Refused) as e:
-        s1.set_gains(2.0, 0.05)                                               # live gains need the configuration
+        s1.set_gains(4.0, 0.10)                                               # live gains need the configuration
     assert "configure() first" in str(e.value)
     bus.group([1, 2]).configure()
-    s1.set_gains(2.0, 0.05)
-    assert servos[0].gains == (round(2.0 * 65536), round(0.05 * 65536))
-    bus.group([1, 2]).set_gains({1: (3.5, 0.1), 2: (1.0, 0.0)})
-    assert (servos[0].gains, servos[1].gains) == ((round(3.5 * 65536), round(0.1 * 65536)), (65536, 0))
+    s1.set_gains(4.0, 0.10)
+    assert servos[0].gains == (round(4.0 * 32768), round(0.10 * 32768))
+    bus.group([1, 2]).set_gains({1: (7.0, 0.2), 2: (2.0, 0.0)})
+    assert (servos[0].gains, servos[1].gains) == ((round(7.0 * 32768), round(0.2 * 32768)), (65536, 0))
     with pytest.raises(Refused) as e:
         s1.set_duty(0.5)                                                      # OFF: it would stay latched
     assert "enable() first" in str(e.value) and writes_to(bus.port, registers.DUTY) == []
@@ -427,8 +427,8 @@ def test_invalid_arguments_raise_invalid_argument():
     s.enable()
     sent = len(bus.port.tx_log)
     nan, inf = float("nan"), float("inf")
-    for call in (lambda: s.set_gains(nan, 0.1), lambda: s.set_gains(-1, 0.1), lambda: s.set_gains(51, 0.1),
-                 lambda: s.set_gains(1.0, -0.1), lambda: s.set_gains(1.0, 2.5), lambda: s.set_gains("1", 0.1),
+    for call in (lambda: s.set_gains(nan, 0.1), lambda: s.set_gains(-1, 0.1), lambda: s.set_gains(101, 0.1),
+                 lambda: s.set_gains(1.0, -0.1), lambda: s.set_gains(2.0, 4.5), lambda: s.set_gains("1", 0.1),
                  lambda: s.set_duty(1.5), lambda: s.set_duty(nan), lambda: s.set_duty(None),
                  lambda: s.move(nan), lambda: s.move(inf), lambda: s.move(1e30), lambda: s.move("0"),
                  lambda: s.move(1e308), lambda: s.move(-1e308, units="deg"), lambda: g.move({1: 1e308}),
@@ -441,7 +441,7 @@ def test_invalid_arguments_raise_invalid_argument():
                  lambda: g.move([0.0, 0.0]), lambda: g.move({1: nan}),
                  lambda: g.set_gains({1: (nan, 0.0)}), lambda: g.set_gains({9: (1.0, 0.0)}),
                  lambda: g.set_gains({1: 1.0}), lambda: g.set_gains({1: {0.1: 9, 0.2: 10}}),
-                 lambda: s.configure(kp=-1), lambda: g.configure(kd=3),
+                 lambda: s.configure(kp=-1), lambda: g.configure(kd=5),
                  lambda: s.lease(-1), lambda: s.lease(61), lambda: s.lease(nan), lambda: s.lease(0.1, "stop"),
                  lambda: g.lease(0.1, "stop"), lambda: g.lease(0.1, []),
                  lambda: g.identify(9), lambda: g.identify(True), lambda: g.identify(1.0), lambda: setattr(s, "led", 2),
@@ -662,7 +662,7 @@ def test_low_level_passthrough():
     assert bus.write(1, registers.LED, b"\1") is False and servos[0].led == 1
     assert bus.sync_read([1, 2], *registers.MOTION) == bus.fast_sync_read([1, 2], *registers.MOTION)
     bus.group([1, 2]).configure()
-    bus.sync_write(registers.GAINS, 8, {1: registers.encode_gains(1.0, 0.0), 2: registers.encode_gains(2.0, 0.0)})
+    bus.sync_write(registers.GAINS, 8, {1: registers.encode_gains(2.0, 0.0), 2: registers.encode_gains(4.0, 0.0)})
     assert (servos[0].gains, servos[1].gains) == ((65536, 0), (131072, 0))
     rows = bus.bulk_read([(1, 64, 68), (2, 1088, 20)])
     assert (len(rows[1]), len(rows[2])) == (68, 20)
@@ -885,7 +885,7 @@ def test_group_gains_reports_cleanly_refused_ids_with_unchecked_option():
     bus = bus_on(servos)
     group = bus.group([1, 2])
     bus.servo(1).configure()
-    gains = {1: (2.0, 0.1), 2: (2.0, 0.1)}
+    gains = {1: (4.0, 0.2), 2: (4.0, 0.2)}
     with pytest.raises(Rejected) as caught:
         group.set_gains(gains)
     assert caught.value.unconfirmed_ids == [2]
@@ -898,9 +898,9 @@ def test_zero_proportional_gain_is_accepted():
     simulated = release_servos(1)[0]
     bus = bus_on([simulated])
     servo = bus.servo(1)
-    assert servo.configure(kp=0, kd=0.03)["kp"] == 0
+    assert servo.configure(kp=0, kd=0.06)["kp"] == 0
     servo.enable()
-    servo.set_gains(0, 0.15)
+    servo.set_gains(0, 0.30)
     assert simulated.gains == (0, 9830)
 
 
@@ -1080,8 +1080,8 @@ def test_fleet_targets_gains_identify_off(fw231_servos):
     assert [target_of(s)[:2] for s in servos] == [(100, 1000), (-200, 1000), (4096, 1000)]
     bus.wire.sleep(1.0)
     assert [v.raw["position_counts"] for v in g.read().values()] == [100, -200, 4096]
-    g.set_gains({1: (1.71, 0.043), 2: (0.5, 0.0), 3: (5.0, 0.06)})
-    assert servos[0].gains == (round(1.71 * 65536), round(0.043 * 65536))
+    g.set_gains({1: (3.42, 0.086), 2: (1.0, 0.0), 3: (10.0, 0.12)})
+    assert servos[0].gains == (round(3.42 * 32768), round(0.086 * 32768))
     g.identify(2)
     assert [s.led for s in servos] == [0, 1, 0]
     g.disable()
@@ -1092,13 +1092,13 @@ def test_fleet_configure_picks_gains_from_the_image(fw231_servos):
     comp = release_servos(1)[0]                                               # the bundled image: cancellation loaded
     bus = bus_on([comp])
     used = bus.servo(1).configure()
-    assert used == dict(kp=3.5, kd=0.10, comp=True)
+    assert used == dict(kp=7.0, kd=0.20, comp=True)
     assert comp.token == 1
     kp, kd = struct.unpack_from("<ii", comp.config, 4)
     assert (kp, kd) == (round(3.5 * 65536), round(0.10 * 65536))
     assert bus.servo(1).configure()["comp"] and comp.token == 2, "token = read 704 word 0 + 1"
     plain = fw231_servos(1)[0]                                                # an image without the cancellation
-    assert bus_on([plain]).servo(1).configure() == dict(kp=1.71, kd=0.043, comp=False)
+    assert bus_on([plain]).servo(1).configure() == dict(kp=3.42, kd=0.086, comp=False)
     comp.enabled = 1
     with pytest.raises(Refused) as e:
         bus_on([comp]).servo(1).configure()
@@ -1186,7 +1186,7 @@ def test_fleet_configure_retries_a_tick_race_and_lease_passes(fw231_servos):
     bus = bus_on([s])
     left = flaky(s, 320, 1)
     servo = bus.servo(1)
-    assert servo.configure() == dict(kp=1.71, kd=0.043, comp=False)
+    assert servo.configure() == dict(kp=3.42, kd=0.086, comp=False)
     assert left == [0] and s.token == 1, "the 7 never applied the config: the same token stays valid"
     servo.lease(0.2, "off")
     servo.enable()

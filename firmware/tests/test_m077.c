@@ -40,7 +40,7 @@ int main(void){
  motion_in m={0,40<<16,0,480,5000,500,true};int32_t tm40,to40,tm60,to60;motion_torque(&m,&tm40,&to40);m.v_hat_q16=60<<16;motion_torque(&m,&tm60,&to60);
  assert(tm60<tm40&&to60<to40);
  m.v_hat_q16=0;m.pwm=480;motion_torque(&m,&tm40,&to40);   /* stall: K*V*d, motion-block K 0.0620 x r */
- double kv=tm40/16777216.0;assert(kv>0.080&&kv<0.087);   /* 0.0620*r = 0.01665 Nm/V x 5 V */
+ double kv=tm40/16777216.0;assert(kv>0.080&&kv<0.087);   /* 0.0620*r = 0.01665 TU/V x 5 V */
  m.v_hat_q16=70<<16;motion_torque(&m,&tm60,&to60);m.v_hat_q16=80<<16;motion_torque(&m,&tm40,&to40);assert(tm60==tm40);   /* clamped */
  puts("M077 beta: arms only on model 1190, reports the NV model, M077 comp tables, 32-count gate, motion constants + 64 rad/s clamp PASS");
  return 0;

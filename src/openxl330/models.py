@@ -8,8 +8,8 @@
 
 Sources (ROBOTIS e-manual, xl330-m077 / xl330-m288 pages): gear ratio 77.5:1 vs 288.4:1, model number 1190 vs 1200,
 no-load speed 383 vs 103 rev/min at 5.0 V (ratio 3.72, the gear ratio), stall torque 0.215 vs 0.52 N*m at 5.0 V (ratio
-2.42, not the gear ratio), the same stall current: so K for the M077 lies between the ratio-scaled 0.0135 N*m/V and the
-stall-scaled 0.0208 N*m/V.
+2.42, not the gear ratio), the same stall current: so K for the M077 lies between the ratio-scaled 0.0271 N*m/V and the
+stall-scaled 0.0417 N*m/V.
 """
 from __future__ import annotations
 
@@ -41,15 +41,16 @@ class Model:
     comp_default: tuple = ()
 
 
-M288 = Model(1200, 'XL330-M288', 288.4, 0.0504, 3.5, 0.10, 1.71, 0.043, False, frozenset({50, 52, 53}),
-             'identified on the bench: the torque constant from a fit to hardware runs, the gains tuned with the gear-train compensation on',
+M288 = Model(1200, 'XL330-M288', 288.4, 0.1008, 7.0, 0.20, 3.42, 0.086, False, frozenset({50, 52, 53}),
+             'torque constant from the gravity torque of weighed pendulums; gains tuned on hardware with the '
+             'gear-train compensation on',
              (68451, 20054, 1401, 6375, 3277, 0, 0, 9040, 0x102))
 
 _N = 77.5 / M288.gear_ratio
 M077 = Model(1190, 'XL330-M077', 77.5, M288.k_nm_per_v * _N, M288.kp_comp * _N ** 2, M288.kd_comp * _N ** 2,
              M288.kp_plain * _N ** 2, M288.kd_plain * _N ** 2, True, frozenset(),
              'assumptions scaled from the M288 by the gear ratio (K by N, gains by N squared); the published stall '
-             'torque suggests K up to 0.0208 N*m/V; to be re-identified on hardware',
+             'torque suggests K up to 0.0417 N*m/V; to be re-identified on hardware',
              (18394, 20054, 101, 469, 12194, 0, 0, 653, 0x102))
 
 MODELS = {m.number: m for m in (M288, M077)}

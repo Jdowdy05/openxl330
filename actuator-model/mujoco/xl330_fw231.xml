@@ -1,0 +1,73 @@
+<!--
+  XL330-M288 servo on fw231-comp2 (fast14 to fast19), MuJoCo 4.0.1 include: the FALLBACK actuator model, for MuJoCo
+  without the per-step code that xl330_fw231_custom.xml needs (no load-dependent or static friction, no heating).
+  openxl330 0.4.0 units: K = 0.1008 N*m/V; booted firmware gains Kp 7.0 N*m/rad, Kd 0.20 N*m*s/rad.
+  SI at the output shaft, gear 1. Joint angle = openxl330's calibrated position in rad.
+
+  Classes: xl330_fw231 = nominal; _servo_a, _servo_b, _servo_c, _servo_d = single servos (params.json "native_fallback"); each has
+  a _portable twin (general actuator: a plain force limit instead of the voltage clamp, for engines without dcmotor).
+  Use (goal position only):  <joint class="xl330_fw231" .../>  <dcmotor class="xl330_fw231" joint="..."/>  (ctrl = rad)
+  Profiled moves: input="pos vel ff", ctrl = [q_ref, v_ref, ff_gain * a_ref + vel_ff * v_ref] (MODEL.md).
+  The classes are effective parameters for a heavy, gravity-loaded link. For a light or horizontal link set the
+  resistance, damping and the controller's kd per joint (MODEL.md, "MuJoCo without the per-step kernel").
+  Supply voltage: controller[5] (5.1 V in the classes). Timestep 0.5 ms (nsample covers 1 ms at coarser steps).
+-->
+<mujoco model="xl330_fw231">
+  <default>
+    <default class="xl330_fw231">
+      <joint frictionloss="0.011604329745057498"/>
+      <dcmotor motorconst="0.4137236206085687" resistance="4.622397547155488" input="pos"
+               controller="7.812474438895508 0.0 0.22035779589538973 0.0 0.0 5.1" damping="0.0031593176277174943 0.00011643323864413343 0.0"
+               armature="0.00040911409764641995" delay="0.0005" nsample="2"/>
+    </default>
+    <default class="xl330_fw231_portable">
+      <joint frictionloss="0.011604329745057498" damping="0.0031593176277174943 0.00011643323864413343 0.0" armature="0.00040911409764641995"/>
+      <general gaintype="fixed" gainprm="7.812474438895508" biastype="affine" biasprm="0 -7.812474438895508 -0.22035779589538973"
+               forcelimited="true" forcerange="-0.45647100743252544 0.45647100743252544" delay="0.0005" nsample="2"/>
+    </default>
+    <default class="xl330_fw231_servo_a">
+      <joint frictionloss="0.009233554821394372"/>
+      <dcmotor motorconst="0.42417119217692323" resistance="4.846224095828534" input="pos"
+               controller="7.88379383812335 0.0 0.22316278946677773 0.0 0.0 5.1" damping="0.002392021177124973 0.0 0.0"
+               armature="0.0004046646038722202" delay="0.0005" nsample="2"/>
+    </default>
+    <default class="xl330_fw231_servo_a_portable">
+      <joint frictionloss="0.009233554821394372" damping="0.002392021177124973 0.0 0.0" armature="0.0004046646038722202"/>
+      <general gaintype="fixed" gainprm="7.88379383812335" biastype="affine" biasprm="0 -7.88379383812335 -0.22316278946677773"
+               forcelimited="true" forcerange="-0.4463832124404608 0.4463832124404608" delay="0.0005" nsample="2"/>
+    </default>
+    <default class="xl330_fw231_servo_b">
+      <joint frictionloss="0.015496148435494466"/>
+      <dcmotor motorconst="0.4163745528136616" resistance="4.261506673086379" input="pos"
+               controller="7.888201494620339 0.0 0.2217541296083638 0.0 0.0 5.1" damping="0.003926614078310016 0.0 0.0"
+               armature="0.0004270170711757233" delay="0.0005" nsample="2"/>
+    </default>
+    <default class="xl330_fw231_servo_b_portable">
+      <joint frictionloss="0.015496148435494466" damping="0.003926614078310016 0.0 0.0" armature="0.0004270170711757233"/>
+      <general gaintype="fixed" gainprm="7.888201494620339" biastype="affine" biasprm="0 -7.888201494620339 -0.2217541296083638"
+               forcelimited="true" forcerange="-0.49830033888266334 0.49830033888266334" delay="0.0005" nsample="2"/>
+    </default>
+    <default class="xl330_fw231_servo_c">
+      <joint frictionloss="0.0077125110546205295"/>
+      <dcmotor motorconst="0.40648638323133635" resistance="4.758683419289763" input="pos"
+               controller="8.015660895485281 0.0 0.2259900177162294 0.0 0.0 5.1" damping="0.003635981264105862 0.00023286647728826685 0.0"
+               armature="0.00037783348525311677" delay="0.0005" nsample="2"/>
+    </default>
+    <default class="xl330_fw231_servo_c_portable">
+      <joint frictionloss="0.0077125110546205295" damping="0.003635981264105862 0.00023286647728826685 0.0" armature="0.00037783348525311677"/>
+      <general gaintype="fixed" gainprm="8.015660895485281" biastype="affine" biasprm="0 -8.015660895485281 -0.2259900177162294"
+               forcelimited="true" forcerange="-0.4356416201330796 0.4356416201330796" delay="0.0005" nsample="2"/>
+    </default>
+    <default class="xl330_fw231_servo_d">
+      <joint frictionloss="0.009079699495061721"/>
+      <dcmotor motorconst="0.40327604904021425" resistance="4.973230132941753" input="pos"
+               controller="7.609287982305736 0.0 0.21377224680177334 0.0 0.0 5.1" damping="0.003635981264105862 0.00017371774971460205 0.0"
+               armature="0.00044039471003972313" delay="0.0005" nsample="2"/>
+    </default>
+    <default class="xl330_fw231_servo_d_portable">
+      <joint frictionloss="0.009079699495061721" damping="0.003635981264105862 0.00017371774971460205 0.0" armature="0.00044039471003972313"/>
+      <general gaintype="fixed" gainprm="7.609287982305736" biastype="affine" biasprm="0 -7.609287982305736 -0.21377224680177334"
+               forcelimited="true" forcerange="-0.4135557364381434 0.4135557364381434" delay="0.0005" nsample="2"/>
+    </default>
+  </default>
+</mujoco>

@@ -20,11 +20,19 @@ void bridge_disable(void);
  * Invalid input/hardware faults latch until bridge_init(). A live sign change
  * returns false, blanks output, and sets no fault; call again on the next
  * control tick. Caller provides that tick interval and all motion permission.
- * Zero is always electrically disabled, including when this returns false.
+ * Zero is electrically disabled (coast), including when this returns false; with the brake on (bridge_set_brake) a
+ * successful zero brakes instead.
  * Single caller / serialized control context is required. */
 void bridge_set_fast_reversal(bool on);
 bool bridge_set(int16_t signed_high_ticks, uint16_t absolute_cap);
 int16_t bridge_applied(void);
+/* fast19 (write 1156, OFF only): brake at zero. On: a zero request holds the gate high with CCR1 0 (both low sides on)
+ * instead of disabling; bridge_disable() and every failure still coast. Off at boot. */
+void bridge_set_brake(bool on);
+/* fast19 (1156 bit 1): PA12 (STSPIN250 EN\FAULT net, which PA11 drives) as an input with pull-up. */
+void bridge_fault_pin_init(void);
+/* Bit 0: gate (PA11) output latch high. Bit 1: PA12 reads low. */
+uint32_t bridge_fault_pins(void);
 /* Also polls break flags and fails closed if a break has appeared. */
 uint32_t bridge_faults(void);
 #endif

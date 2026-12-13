@@ -67,7 +67,7 @@ def test_sync_write_without_replies_costs_only_its_wire_time(monkeypatch):
         calls = []
         monkeypatch.setattr(time, 'sleep', calls.append)
         sent = len(bus.port.tx_log)
-        group.set_gains({1: (3.5, 0.1), 2: (3.5, 0.1)}, verify=False)
+        group.set_gains({1: (7.0, 0.2), 2: (7.0, 0.2)}, verify=False)
         frames = [data for _, data in bus.port.tx_log[sent:]]
     assert len(frames) == 1                                  # one Sync Write, no reply
     assert calls == [pytest.approx(len(frames[0]) * 10 / 1_000_000)]

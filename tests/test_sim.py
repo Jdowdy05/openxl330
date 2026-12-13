@@ -171,7 +171,7 @@ def test_sim_boots_installed_release(sim_bus, packaged, flash_snapshot_of):
     assert (w0 & 0xFFFF, (w0 >> 16) & 0xFF, w0 >> 24) == (rid["number"], 1, rid["abi"])
     assert (w1, w2, w3) == (rid["source_id"], 0, 0)
     assert wire.read(4, 1136, 8) == struct.pack("<II", zlib.crc32(before[0]), 0x4000)
-    assert registers.decode_busdiag(wire.read(4, *registers.BUSDIAG))["abi"] == rid["abi"] == 6
+    assert registers.decode_busdiag(wire.read(4, *registers.BUSDIAG))["abi"] == rid["abi"] == 7
     with pytest.raises(Rejected) as e:
         wire._flash_read(4, 0x08000000, 16)                             # the release never returns loader bytes
     assert e.value.error == 4
@@ -260,7 +260,7 @@ def _motion(wire, servo_id=1):
 
 def _configure(wire, servo_id=1):
     token = struct.unpack_from("<I", wire.read(servo_id, *registers.PD_CONFIG_READ))[0] + 1
-    wire.write(servo_id, registers.PD_CONFIG, registers.pd_config(1.71, 0.043, token))
+    wire.write(servo_id, registers.PD_CONFIG, registers.pd_config(3.42, 0.086, token))
 
 
 def _target_word(wire, servo_id=1):

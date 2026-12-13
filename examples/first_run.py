@@ -7,10 +7,10 @@ import sys
 
 from openxl330 import Bus, Error
 
-# Low PD gains, well below the ones configure() chooses when you give it no gains. With kp = 1.0 N·m/rad the joint
-# pushes back with about 0.017 N·m per degree of error, so it is soft. Raise the gains only after this run works.
-KP = 1.0           # proportional gain, N·m/rad
-KD = 0.03          # derivative gain, N·m·s/rad
+# Low PD gains, well below the ones configure() chooses when you give it no gains. With kp = 2.0 N·m/rad the joint
+# pushes back with about 0.035 N·m per degree of error, so it is soft. Raise the gains only after this run works.
+KP = 2.0           # proportional gain, N·m/rad
+KD = 0.06          # derivative gain, N·m·s/rad
 MOVE_DEG = 5.0     # size of the move, degrees
 MOVE_S = 1.5       # duration of each half of the move, seconds: a slow quintic profile
 SETTLE_S = 0.3     # time to keep watching after each half, seconds

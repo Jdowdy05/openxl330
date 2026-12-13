@@ -105,12 +105,15 @@ RELEASE = images.Release(images.DEFAULT_RELEASE)
 
 
 def fast18_servo(nv_id=1, release=FAST18, **kw):
-    """A servo running fast18 (release 18, ABI 6: 1148, the seven rates, the 200 ms window): the bundled image whose
-    release ID is `release`, else the default image reporting `release` (a stand-in that a reinstall replaces)."""
-    for name in images.RELEASES:
-        if images.Release(name).release_id == release:
-            return SimServo(nv_id, mode='app', program=images.Release(name).packaged().raw, seed=nv_id, **kw)
+    """A servo running fast18 (release 18, ABI 6: 1148, the seven rates, the 200 ms window). fast18 is no longer
+    bundled: the program is the bundled default image, and it reports the release ID `release`, also after a
+    reinstall."""
     return SimServo(nv_id, mode='app', program=RELEASE.packaged().raw, seed=nv_id, release_id=release, **kw)
+
+
+def bundled_servo(nv_id=1, **kw):
+    """A servo running the bundled default release, which a reinstall replaces."""
+    return SimServo(nv_id, mode='app', program=RELEASE.packaged().raw, seed=nv_id, **kw)
 
 
 def switch(wire, servo_id, bps):
@@ -428,10 +431,10 @@ def test_fast17_has_no_saved_baud_feature():
     assert info.supported and 'saved_baud' not in info.features and 'set_id' in info.features
 
 
-def test_abi_7_is_newer_than_this_version():
-    bus = fast18_bus(fast18_servo(1, release=dict(FAST18, number=19, abi=7)))
+def test_abi_8_is_newer_than_this_version():
+    bus = fast18_bus(fast18_servo(1, release=dict(FAST18, number=20, abi=8)))
     info = bus.servo_info(1)
-    assert not info.supported and info.abi == 7
+    assert not info.supported and info.abi == 8
 
 
 def test_servo_baud_settings():
@@ -817,7 +820,7 @@ def test_update_keeps_a_saved_rate(tmp_path):
     """The log page survives the install: the rate is cleared before F9 (so the new image comes up at 1 Mbaud, no
     window to race) and saved again once the install is verified."""
     from openxl330 import install
-    a, b = fast18_servo(1), fast18_servo(2)
+    a, b = bundled_servo(1), fast18_servo(2)
     a.baud_log = [1]                                             # 57600 saved, running at 1M
     wire, port = make_bus([a, b])
     r = install.update(wire, servo_id=1, records=tmp_path)
@@ -830,7 +833,7 @@ def test_update_keeps_a_saved_rate(tmp_path):
 
 def test_update_without_a_saved_rate_writes_no_1148(tmp_path):
     from openxl330 import install
-    a = fast18_servo(1)
+    a = bundled_servo(1)
     wire, port = make_bus([a])
     r = install.update(wire, servo_id=1, records=tmp_path)
     assert r['completed'] and r['saved_baud'] == dict(before=None, after=None)
@@ -841,13 +844,140 @@ def test_update_to_the_logging_image_clears_the_saved_rate(tmp_path):
     """The logging images have no settings log: the rate is cleared (a later performance image would bring a stale one
     back) and the receipt says so."""
     from openxl330 import install
-    a = fast18_servo(1)
+    a = bundled_servo(1)
     a.baud_log = [1]
     wire, port = make_bus([a])
     r = install.update(wire, servo_id=1, variant='logging', records=tmp_path)
     assert r['completed'] and r['saved_baud'] == dict(before=57_600, after=None)
-    assert any('57600' in w and 'fw231-comp2-fast18-log' in w for w in r['warnings'])
-    assert a.baud_log[-1] == 0xFF and a.baud == 1_000_000
+    assert any('57600' in w and 'fw231-comp2-fast19-log' in w for w in r['warnings'])
+    # The fast19 logging images (39088 B) reach into the log page, so the sim's loader erases it: an empty log proves
+    # nothing here. The clearing save (0xFF) must have been sent before F9, and no rate after it.
+    assert _log_ops(port) == [('save', 0xFF), ('f9',)]
+    assert (a.baud_log[-1:] in ([0xFF], [])) and a.baud == 1_000_000
+
+
+def left_in_loader_by(servo, start):
+    """Run `start(wire)` with one flash byte corrupted: the loader's check fails and the servo stays in the loader.
+    Returns a wire at the loader's rate."""
+    from openxl330.errors import InstallError
+    from openxl330.wire import LOADER_BAUD
+    real = servo.flash_write
+
+    def corrupt(address, data):
+        data = bytearray(data)
+        data[1000] ^= 0xFF
+        real(address, bytes(data))
+    servo.flash_write = corrupt
+    with pytest.raises(InstallError):
+        start(make_bus([servo], LOADER_BAUD if servo.mode == 'loader' else 1_000_000)[0])
+    servo.flash_write = real
+    assert servo.mode == 'loader'
+    return make_bus([servo], LOADER_BAUD)
+
+
+@pytest.mark.parametrize('failed_recovers', [0, 1])
+@pytest.mark.parametrize('variant', ['performance', 'logging'])
+def test_recover_says_that_the_failed_update_cleared_the_saved_rate(tmp_path, variant, failed_recovers):
+    """`update` clears the saved rate before F9 and saves it again at the end. When it fails in between, `recover` does
+    not save it: its own receipt must say that the rate is lost, also after a recover that failed as well."""
+    from openxl330 import install
+    a = bundled_servo(1)
+    a.baud_log = [4]                                             # 2 Mbaud saved, running at 1M
+    wire, _ = left_in_loader_by(a, lambda w: install.update(w, servo_id=1, variant=variant, records=tmp_path))
+    for _ in range(failed_recovers):
+        wire, _ = left_in_loader_by(a, lambda w: install.recover(w, servo_id=1, records=tmp_path))
+    r = install.recover(wire, servo_id=1, records=tmp_path)
+    assert a.mode == 'app' and a.baud_log[-1:] in ([0xFF], []) and r['saved_baud_lost'] == 2_000_000
+    (warning,) = [w for w in r['warnings'] if '2 Mbaud' in w]
+    assert warning.startswith('ID 1 had 2 Mbaud saved as its start-up rate') and 'starts at 1 Mbaud' in warning
+    again = '`openxl330 set-baud --port SIM --to 2000000 --save`'
+    if variant == 'performance':
+        assert again in warning and 'settings log' not in warning
+    else:
+        assert again not in warning and 'fw231-comp2-fast19-log has no settings log' in warning
+
+
+def test_recover_says_nothing_about_a_saved_rate_that_is_still_there(tmp_path, monkeypatch):
+    """The warning is about what the servo holds now, not about what the failed run did."""
+    from openxl330 import install
+    a = bundled_servo(1)
+    a.baud_log = [4]
+    wire, _ = left_in_loader_by(a, lambda w: install.update(w, servo_id=1, records=tmp_path))
+    real = install._verify_installed
+
+    def verify(*args):
+        a.baud_log = [4]                                         # the rate is in the log again
+        return real(*args)
+    monkeypatch.setattr(install, '_verify_installed', verify)
+    r = install.recover(wire, servo_id=1, records=tmp_path)
+    assert 'saved_baud_lost' not in r and not [w for w in r['warnings'] if 'start-up rate' in w]
+
+
+def test_recover_says_nothing_about_a_cleared_1_mbaud(tmp_path):
+    """1 Mbaud is where a servo starts without a saved rate, so nothing is lost."""
+    from openxl330 import install
+    a = bundled_servo(1)
+    a.baud_log = [3]
+    wire, _ = left_in_loader_by(a, lambda w: install.update(w, servo_id=1, records=tmp_path))
+    r = install.recover(wire, servo_id=1, records=tmp_path)
+    assert a.baud_log == [3, 0xFF] and 'saved_baud_lost' not in r
+    assert not [w for w in r['warnings'] if 'start-up rate' in w]
+
+
+@pytest.mark.parametrize('failed_recovers', [0, 1])
+def test_recover_finishes_when_the_reply_about_the_saved_rate_is_lost(tmp_path, failed_recovers):
+    from openxl330 import install
+    a = bundled_servo(1)
+    a.baud_log = [4]
+    wire, _ = left_in_loader_by(a, lambda w: install.update(w, servo_id=1, records=tmp_path))
+    for _ in range(failed_recovers):
+        wire, _ = left_in_loader_by(a, lambda w: install.recover(w, servo_id=1, records=tmp_path))
+    real, lost = a.on_frame, []
+
+    def deaf(f, clock):
+        if f['instruction'] == 2 and f['params'] == struct.pack('<HH', *registers.SETTINGS_READ):
+            lost.append(f)
+            return None
+        return real(f, clock)
+    a.on_frame = deaf
+    r = install.recover(wire, servo_id=1, records=tmp_path)
+    assert lost and r['completed'] and r['saved_baud_lost'] == 2_000_000 and not r['in_loader']
+    (warning,) = [w for w in r['warnings'] if '2 Mbaud' in w]
+    assert 'did not answer' in warning and 'may start at 1 Mbaud' in warning
+    assert '`openxl330 set-baud --port SIM --to 2000000 --save`' in warning
+
+
+def test_recover_without_a_cleared_rate_does_not_ask_for_it(tmp_path):
+    from openxl330 import install
+    a = bundled_servo(1)
+    wire, port = left_in_loader_by(a, lambda w: install.update(w, servo_id=1, records=tmp_path))
+    r = install.recover(wire, servo_id=1, records=tmp_path)
+    assert 'saved_baud_lost' not in r and not [w for w in r['warnings'] if 'start-up rate' in w]
+    assert struct.pack('<HH', *registers.SETTINGS_READ) not in b''.join(d for _, d in port.tx_log)
+
+
+def test_cli_recover_prints_the_lost_rate_and_the_printed_command_saves_it_again(tmp_path, capsys, monkeypatch):
+    import re
+    import shlex
+    from openxl330 import cli
+    from openxl330.wire import LOADER_BAUD
+    from test_cli import use_sim
+    monkeypatch.setattr(cli, '_sim_records', lambda args: tmp_path)
+    a = bundled_servo(1)
+    a.baud_log = [4]
+    real, a.flash_write = a.flash_write, lambda address, data: real(address, b'\0' * len(data))
+    use_sim(monkeypatch, a)
+    assert cli.main(['--sim', '1', 'update', '--id', '1']) == 1 and a.mode == 'loader'
+    a.flash_write = real
+    use_sim(monkeypatch, a, baud=LOADER_BAUD)
+    capsys.readouterr()
+    assert cli.main(['--sim', '1', 'recover', '--id', '1']) == 0
+    err = capsys.readouterr().err
+    assert 'warning: ID 1 had 2 Mbaud saved as its start-up rate' in err and a.baud_log[-1] == 0xFF
+    command = re.search(r'`(openxl330 set-baud [^`]*)`', err)[1]
+    use_sim(monkeypatch, a)
+    assert cli.main(['--sim', '1', *shlex.split(command.replace('--port SIM ', ''))[1:]]) == 0
+    assert a.baud_log[-1] == 4
 
 
 def test_update_refused_before_f9_when_the_saved_rate_cannot_be_cleared(tmp_path):
@@ -878,7 +1008,7 @@ def test_update_census_skips_a_rate_the_adapter_refuses(tmp_path):
     from conftest import FakeClock
     from openxl330.wire import Wire
     clock = FakeClock()
-    port = NoFourMegabaud([fast18_servo(1)], clock)
+    port = NoFourMegabaud([bundled_servo(1)], clock)
     port.baudrate = 1_000_000
     wire = Wire(port, clock=clock, sleep=clock.sleep)
     assert install.update(wire, servo_id=1, records=tmp_path)['completed']

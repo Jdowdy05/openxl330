@@ -58,8 +58,9 @@ The Python fault list names known bits and reports any other bit as `bit N`. Som
 | 64 | `config` | Check controller configuration and target values against the release and register map. |
 | 128 | `travel` | Reserved. openxl330's firmware releases do not raise it. |
 | 256 | `speed` | Reserved. openxl330's firmware releases do not raise it. |
-| 512 | `daq` | Data-acquisition fault on the logging images, which have the sample queue. Check the queue, readout rate and drops. |
+| 512 | `daq` | Reserved. openxl330's firmware releases do not raise it. |
 | 1024 | `energy` | The controller reached a terminal condition. Check firmware release, controller status and the first-trip record before re-arming. |
+| 2048 | `driver` | Release 19 only, and only with `set_driver_options(fault_check=True)`: the motor driver held its fault line low for 25.5 ms (51 ticks) and the servo turned OFF. Check supply, wiring, motor and temperature, then `clear_faults()`. A real driver cut-out has not been seen on hardware. |
 
 Warnings are not faults: torque stays on and nothing latches. `status().warnings` (the CLI `status` Warnings column) shows:
 
